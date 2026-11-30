@@ -37,6 +37,7 @@ Models download from Hugging Face on first use. Put photos and clips in `footage
 | `tools/depth.py` | Depth maps for photos; depth videos, point clouds and camera paths for short clips |
 | `tools/compare.py` | Runs four DA3 models on the same frames and measures how much they disagree |
 | `tools/live.py` + `web/live3d.html` | Webcam depth, live, with the belt's motor zones and a browser 3D view |
+| `tools/belt_gpio.py` | Runs on the Pi: one motor per belt zone, driven by `live.py --belt` with PWM, stronger when closer |
 
 ## Live webcam
 
@@ -45,10 +46,13 @@ uv run tools/live.py
 uv run tools/live.py --model 5                    # metric model: distances in metres
 uv run tools/live.py --source footage/Photos-1-001/PXL_20261116_161842089.mp4 --headless 120   # timing, no camera
 uv run tools/live.py --source http://127.0.0.1:8080/stream --model 5 --hfov 93   # belt camera, streamed from the Pi
+uv run tools/live.py --source http://127.0.0.1:8080/stream --model 5 --hfov 93 --belt 127.0.0.1:8090   # and the motor pins
 ```
 
-The last line needs the Pi's camera stream and an SSH tunnel; see
-[docs/raspberry-pi.md](docs/raspberry-pi.md#streaming-the-camera-to-the-laptop).
+The last two lines need the Pi's camera stream and an SSH tunnel; see
+[docs/raspberry-pi.md](docs/raspberry-pi.md#streaming-the-camera-to-the-laptop). With `--belt`, each zone
+that turns red runs its motor on the Pi, through `tools/belt_gpio.py` running there, harder the closer
+the obstacle; see [docs/raspberry-pi.md](docs/raspberry-pi.md#motor-pins).
 
 ## Headless quadrant logging
 
@@ -94,6 +98,9 @@ pixels at the model's input size. The focal length comes from the camera's horiz
 [docs/design.md](docs/design.md#hardware)). A wrong field of view scales every distance by the same
 factor, so check against a tape measure. With it, the zones show metres and alert when their nearest part
 is closer than `--zone-metres` (default 1.0).
+
+A red zone also shows its motor strength, a percentage that rises from 1% at the alert distance to 100%
+at `--zone-full` (default 0.3) times it: 0.3 m with the metric model's defaults.
 
 ## Depth maps and short clips
 

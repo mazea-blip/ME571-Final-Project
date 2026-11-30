@@ -55,7 +55,7 @@ buzz.
 | ToF sensors | 2× VL53L1X at the hips, angled ~30° outward, 0–4 m | Shared I2C bus; separate XSHUT pins give each a unique address at startup. A third is kept as a spare. |
 | Controller | Raspberry Pi (a Pi 5 in the risk estimates) | Pocket unit, with the battery. A Pi 5 (16 GB) on Ubuntu Server 24.04, set up as in [raspberry-pi.md](raspberry-pi.md). |
 | Power | 5 V / 3 A, 10,000 mAh bank in a vented pocket enclosure | About 3–4 hours of use. A Pi 5 is rated for 5 V / 5 A; on weaker supplies it browned out (see [Risks](#risks)). |
-| Motors | 4× 3 V coin vibration motors, two on each hip, none at the front | Driven through 2N2222 transistors with flyback diodes |
+| Motors | 4× 3 V coin vibration motors, two on each hip, none at the front | Driven through a ULN2803A Darlington array module (eight channels, base resistors and flyback diodes built in); wiring in [raspberry-pi.md](raspberry-pi.md#motor-pins) |
 
 Signal chain (Fig. 1 of the pre-proposal): camera and ToF sensors → Raspberry Pi (object detection and
 distance mapping) → transistor drivers → vibration motors.
