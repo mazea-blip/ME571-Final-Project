@@ -2,25 +2,26 @@
 # requires-python = ">=3.10"
 # dependencies = ["lgpio>=0.2.2"]
 # ///
-"""Drives the belt's motors on the Raspberry Pi from tools/live.py's zones, stronger when closer.
+"""Drives the belt's motors on the Raspberry Pi from tools/live.py's zones.
 
 On the Pi:
     uv run tools/belt_gpio.py           # wait for live.py on 127.0.0.1:8090
     uv run tools/belt_gpio.py --test    # ramp each zone's motor from weak to full, in order
 
 live.py runs on the laptop and reaches this through an SSH tunnel (docs/raspberry-pi.md). After
-each depth frame it sends a strength from 0 to 100 per zone: 0 while the zone is clear, then
-rising as the nearest obstacle in it gets closer. Each zone's pin drives its motor with PWM,
+each depth frame it sends a strength from 0 to 100 per zone: 0 while the zone is clear, and
+its Strength slider's level while the zone is red. Each zone's pin drives its motor with PWM,
 switching it --freq times a second and on for a share of each cycle (the duty cycle) that goes
-from --min-duty at strength 1 to --max-duty at 100:
+from --min-duty at strength 1 to --max-duty at 100. A duty of 100% holds the pin steady high
+instead, so full strength is exact: lgpio's PWM timing varies (100% once read 96% on the pin).
 
-    Zone        GPIO  Header pin  ULN2803A input
-    Far-Left    17    11          1B
-    Left        27    13          2B
-    Near-Left   22    15          3B
-    Near-Right  23    16          4B
-    Right       24    18          5B
-    Far-Right   25    22          6B
+    Zone        GPIO  Header pin
+    Far-Left    26    37
+    Left        19    35
+    Near-Left   13    33
+    Near-Right  17    11
+    Right       27    13
+    Far-Right   22    15
 
 Every pin goes low when no line has come for --watchdog seconds (live.py stalled or the link
 dropped), when live.py disconnects, and when this program stops.
@@ -39,7 +40,7 @@ os.environ.setdefault("LG_WD", "/tmp")  # lgpio leaves a notification pipe in th
 import lgpio  # noqa: E402
 
 ZONES = ["Far-Left", "Left", "Near-Left", "Near-Right", "Right", "Far-Right"]  # tools/live.py's order
-PINS = [17, 27, 22, 23, 24, 25]  # BCM GPIO numbers, one per zone
+PINS = [26, 19, 13, 17, 27, 22]  # BCM GPIO numbers, one per zone
 PROTOCOL = "2"  # 1 was on/off; 2 sends a strength per zone. Must match tools/live.py.
 
 
@@ -73,6 +74,7 @@ class Motors:
             lgpio.gpio_claim_output(self.handle, pin, 0)
         self.off = (0,) * len(pins)
         self.levels = self.off
+        self.pwm: set[int] = set()  # pins whose PWM is running; the others are held steady low or high
 
     def duty(self, level: int) -> float:
         """Strength 0-100 to duty cycle in percent: 0 is off, 1 is --min-duty, 100 is --max-duty."""
@@ -84,11 +86,15 @@ class Motors:
         for pin, old, new in zip(self.pins, self.levels, levels):
             if new == old:
                 continue
-            if new == 0:
-                lgpio.tx_pwm(self.handle, pin, 0, 0)  # stop the PWM, then make sure the pin is low
-                lgpio.gpio_write(self.handle, pin, 0)
-            else:
-                lgpio.tx_pwm(self.handle, pin, self.freq, self.duty(new))
+            duty = self.duty(new)
+            if 0 < duty < 100:
+                lgpio.tx_pwm(self.handle, pin, self.freq, duty)
+                self.pwm.add(pin)
+                continue
+            if pin in self.pwm:  # stop the PWM (lgpio refuses to stop one that isn't running)
+                lgpio.tx_pwm(self.handle, pin, 0, 0)
+                self.pwm.discard(pin)
+            lgpio.gpio_write(self.handle, pin, 1 if duty >= 100 else 0)  # 100% is steady high, not PWM
         self.levels = levels
 
     def describe(self, levels: tuple[int, ...]) -> str:
@@ -177,7 +183,7 @@ def main() -> None:
                    help="duty cycle at the weakest strength: enough to start a motor (default: %(default)g)")
     p.add_argument("--max-duty", type=percent, default=75, metavar="PCT",
                    help="duty cycle at full strength: 75%% of 5 V less the ULN2803A's ~1 V drop "
-                        "is about 3 V (default: %(default)g)")
+                        "is about 3 V; 100 holds the pin steady high (default: %(default)g)")
     p.add_argument("--test", action="store_true", help="ramp each zone's motor from weak to full, then exit")
     args = p.parse_args()
     pin_list = [int(x) for x in args.pins.split(",")]

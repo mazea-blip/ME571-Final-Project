@@ -26,13 +26,20 @@ focal length comes from the camera's horizontal field of view, --hfov (default 7
 a wrong field of view scales every distance). With it the zones show metres and alert when
 their nearest part is closer than --zone-metres (default 1.0).
 
-Motor strength: a red zone's motor strength (the % in its box) rises from 1% at the alert
-distance to 100% at --zone-full (default 0.3) times it: 0.3 m with --zone-metres 1.0.
+Closeness: without --belt, a red zone's box shows how close it is as a %, rising from 1% at the
+alert distance to 100% at --zone-full (default 0.3) times it: 0.3 m with --zone-metres 1.0.
 
-Belt motors: with --belt HOST:PORT, every depth frame's zone strengths go to tools/belt_gpio.py
-on the belt's Pi, which drives one motor pin per zone with PWM, harder the higher the strength.
-Start it and an SSH tunnel to it first (docs/raspberry-pi.md). If the frames stop, the Pi sets
-every pin low.
+Belt motors: with --belt HOST:PORT, every depth frame sends each zone's motor level to
+tools/belt_gpio.py on the belt's Pi, which drives one motor pin per zone with PWM, harder the
+higher the level. Every red zone gets the same level, --motor-strength (default 100), and a clear
+zone 0. Start it and an SSH tunnel to it first (docs/raspberry-pi.md). If the frames stop, the Pi
+sets every pin low. The motors start off: click the MOTORS button at the top left of the camera
+window, or press b, to turn them on, and again to turn them off, which sets every pin low at once.
+With --no-view there is no button, so they run from the start.
+
+Sliders: under the button, Strength sets the motor level (with --belt) and Distance the alert
+distance in metres (model 5); click or drag along them, or use the keys below. They start from
+--motor-strength and --zone-metres each run.
 
 Keys (with the camera or depth window focused):
     1 2 3 4 5 switch model: SMALL, BASE, MONO-LARGE, LARGE-1.1, METRIC-LARGE (first switch loads it)
@@ -41,6 +48,9 @@ Keys (with the camera or depth window focused):
     m         toggle 3D mode: live frame / build map
     c         clear the map
     z         toggle the belt zones
+    b         turn the belt motors on/off (with --belt; same as the camera window's button)
+    [ ]       motor strength down/up 5% (with --belt)
+    - =       alert distance down/up 0.05 m
     q / Esc   quit
 
 Test without a camera:  uv run tools/live.py --source footage/clip.mp4 --headless 120
@@ -340,12 +350,25 @@ class Belt(threading.Thread):
         self.status = "connecting..."
         self.cond = threading.Condition()
         self.levels, self.seq = "", 0
+        self.enabled = False  # motors start off; set_enabled() turns them on
+        self.level = 100      # every red zone's motor level, 0-100 (--motor-strength, the Strength slider)
 
     def update(self, zones: list[Zone]) -> None:
         with self.cond:
-            self.levels = " ".join(str(z.strength) for z in zones)
+            self.levels = " ".join(str(self.level) if self.enabled and z.alert else "0" for z in zones)
             self.seq += 1
             self.cond.notify()
+
+    def set_enabled(self, on: bool) -> None:
+        """Turn the motors on or off. Off sends zeros straight away, so the pins go low without
+        waiting for the next depth frame."""
+        with self.cond:
+            self.enabled = on
+            if not on:
+                self.levels = " ".join("0" for _ in ZONES)
+                self.seq += 1
+                self.cond.notify()
+        print(f"belt motors: {'on' if on else 'off'}", flush=True)
 
     def set_status(self, status: str) -> None:
         if status != self.status:
@@ -717,8 +740,64 @@ def draw_hud(img: np.ndarray, lines: list[str], footer: str) -> None:
     cv2.putText(img, footer, (pad, img.shape[0] - pad), font, 0.5, (230, 230, 230), 1, cv2.LINE_AA)
 
 
-def draw_zones(img: np.ndarray, zones: list[Zone]) -> None:
-    """Waist band outline, each zone's box and ratio; alerting zones in thick red."""
+MOTOR_BUTTON = (16, 16, 300, 76)  # x0, y0, x1, y1 in camera-image pixels
+
+
+def draw_motor_button(img: np.ndarray, on: bool) -> None:
+    """The camera window's MOTORS ON/OFF button: green while the belt motors are on."""
+    x0, y0, x1, y1 = MOTOR_BUTTON
+    cv2.rectangle(img, (x0, y0), (x1, y1), (0, 150, 0) if on else (70, 70, 70), -1)
+    cv2.rectangle(img, (x0, y0), (x1, y1), (255, 255, 255), 2)
+    text, font = ("MOTORS ON" if on else "MOTORS OFF"), cv2.FONT_HERSHEY_SIMPLEX
+    (tw, th), _ = cv2.getTextSize(text, font, 1.0, 2)
+    cv2.putText(img, text, (x0 + (x1 - x0 - tw) // 2, y0 + (y1 - y0 + th) // 2), font, 1.0,
+                (255, 255, 255), 2, cv2.LINE_AA)
+
+
+SLIDER_X = (180, 560)       # the sliders' track ends, in camera-image pixels
+SLIDER_PANEL = (8, 86, 940, 196)  # x0, y0, x1, y1: the darkened strip behind them
+
+
+class Slider:
+    """A horizontal slider drawn on the camera window: click or drag along it to set the value."""
+
+    def __init__(self, label: str, lo: float, hi: float, step: float, value: float, y: int):
+        self.label, self.lo, self.hi, self.step, self.y = label, lo, hi, step, y
+        self.value = min(max(value, lo), hi)
+
+    def hit(self, x: int, y: int) -> bool:
+        return abs(y - self.y) <= 22 and SLIDER_X[0] - 20 <= x <= SLIDER_X[1] + 20
+
+    def drag(self, x: int) -> None:
+        x0, x1 = SLIDER_X
+        frac = min(max((x - x0) / (x1 - x0), 0.0), 1.0)
+        self.nudge(self.lo + round(frac * (self.hi - self.lo) / self.step) * self.step - self.value)
+
+    def nudge(self, delta: float) -> None:
+        self.value = round(min(max(self.value + delta, self.lo), self.hi), 6)
+
+    def draw(self, img: np.ndarray, text: str) -> None:
+        x0, x1 = SLIDER_X
+        knob = int(x0 + (self.value - self.lo) / (self.hi - self.lo) * (x1 - x0))
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        cv2.putText(img, self.label, (24, self.y + 9), font, 0.8, (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.line(img, (x0, self.y), (x1, self.y), (140, 140, 140), 6, cv2.LINE_AA)
+        cv2.line(img, (x0, self.y), (knob, self.y), (0, 200, 255), 6, cv2.LINE_AA)
+        cv2.circle(img, (knob, self.y), 13, (255, 255, 255), -1, cv2.LINE_AA)
+        cv2.putText(img, text, (x1 + 26, self.y + 9), font, 0.8, (255, 255, 255), 2, cv2.LINE_AA)
+
+
+def draw_sliders(img: np.ndarray, sliders: list[tuple[Slider, str]]) -> None:
+    x0, y0, x1, y1 = SLIDER_PANEL
+    box = img[y0:y1, x0:x1]
+    box[:] = (box * 0.35).astype(np.uint8)
+    for slider, text in sliders:
+        slider.draw(img, text)
+
+
+def draw_zones(img: np.ndarray, zones: list[Zone], motor: str | None = None) -> None:
+    """Waist band outline, each zone's box and ratio; alerting zones in thick red. With motor
+    (the belt's level, e.g. "60%" or "off"), red zones show that instead of their closeness %."""
     h, w = img.shape[:2]
     y0, y1 = int(h * ZONE_BAND[0]), int(h * ZONE_BAND[1])
     cv2.rectangle(img, (0, y0), (w - 1, y1), (255, 255, 0), 1)
@@ -727,7 +806,8 @@ def draw_zones(img: np.ndarray, zones: list[Zone]) -> None:
         x0, x1 = int(w * z.x0), int(w * z.x1) - 1
         colour = (0, 0, 255) if z.alert else (230, 230, 230)
         cv2.rectangle(img, (x0, y0), (x1, y1), colour, 3 if z.alert else 1)
-        reading = f"{z.near:.2f}{' m' if z.metres else ''}" + (f"  {z.strength}%" if z.alert else "")
+        shown = motor if motor is not None else f"{z.strength}%"
+        reading = f"{z.near:.2f}{' m' if z.metres else ''}" + (f"  {shown}" if z.alert else "")
         for text, y in ((z.name, y1 - 34), (reading, y1 - 10)):
             cv2.putText(img, text, (x0 + 8, y), font, 0.6, (0, 0, 0), 4, cv2.LINE_AA)
             cv2.putText(img, text, (x0 + 8, y), font, 0.6, colour, 2 if z.alert else 1, cv2.LINE_AA)
@@ -828,6 +908,9 @@ def run_no_view(args, engine: DepthEngine, zone_config: dict, belt: Belt | None 
     worker.mirrored = args.mirror and args.source.isdigit()
     worker.zone_near, worker.zone_metres, worker.zone_full = args.zone_near, args.zone_metres, args.zone_full
     worker.belt = belt
+    if belt is not None:
+        belt.level = args.motor_strength
+        belt.set_enabled(True)  # no window, so no button to turn them on
     worker.start()
 
     log_path = timestamped_log_path(zone_config["log_directory"])
@@ -925,8 +1008,8 @@ def main() -> None:
     p.add_argument("--zone-metres", type=float, default=1.0, metavar="M",
                    help="with the metric model, a zone alerts when its nearest part is closer than M metres")
     p.add_argument("--zone-full", type=fraction, default=ZONE_FULL, metavar="F",
-                   help="motor strength is full when a zone's nearest part is at F x the alert distance "
-                        "(default: %(default)s, so 0.3 m with --zone-metres 1.0)")
+                   help="a red zone's closeness %% reaches 100 when its nearest part is at F x the alert "
+                        "distance (default: %(default)s, so 0.3 m with --zone-metres 1.0)")
     p.add_argument("--no-zones", dest="zones", action="store_false", help="start with the belt zones hidden")
     p.add_argument("--headless", type=int, metavar="N", help="process N frames without windows and print timing")
     p.add_argument("--no-view", action="store_true", help="run without camera/depth windows")
@@ -934,6 +1017,9 @@ def main() -> None:
                    help="JSON file containing distance bands and event-log settings")
     p.add_argument("--belt", type=belt_address, metavar="HOST:PORT",
                    help="send zone alerts to tools/belt_gpio.py on the Pi, e.g. 127.0.0.1:8090 through the SSH tunnel")
+    p.add_argument("--motor-strength", type=int, default=100, choices=range(101), metavar="PCT",
+                   help="with --belt, every red zone's motor level, 0-100 (default: %(default)s); belt_gpio.py "
+                        "turns it into a duty between its --min-duty and --max-duty. The Strength slider changes it")
     args = p.parse_args()
     zone_config = load_zone_config(args.config)
     belt = None
@@ -971,8 +1057,36 @@ def main() -> None:
     depth_img, shown_id, zones = None, -1, []
     show_zones = args.zones
     last_log = time.perf_counter()
-    footer = "1-5 model  r res  s smooth  m 3D mode  c clear map  z zones  q quit"
+    footer = ("1-5 model  r res  s smooth  m 3D mode  c clear map  z zones  "
+              + ("b motors  [ ] strength  " if belt is not None else "") + "- = distance  q quit")
     print("Keys" + __doc__.split("Keys")[1].split("Test without")[0].rstrip(), flush=True)
+
+    # The camera window's controls: the MOTORS button and Strength (with --belt), and Distance.
+    strength = Slider("Strength", 0, 100, 1, args.motor_strength, 118) if belt is not None else None
+    distance = Slider("Distance", 0.1, 3.0, 0.05, args.zone_metres, 168)
+    sliders = [s for s in (strength, distance) if s is not None]
+    dragging: list[Slider] = []  # the slider under the held mouse button, if any
+
+    def apply_sliders() -> None:
+        worker.zone_metres = distance.value
+        if belt is not None:
+            belt.level = round(strength.value)
+
+    def mouse(event: int, x: int, y: int, *_) -> None:
+        if event == cv2.EVENT_LBUTTONDOWN:
+            x0, y0, x1, y1 = MOTOR_BUTTON
+            if belt is not None and x0 <= x <= x1 and y0 <= y <= y1:
+                belt.set_enabled(not belt.enabled)
+                return
+            dragging[:] = [s for s in sliders if s.hit(x, y)][:1]
+        elif event == cv2.EVENT_LBUTTONUP:
+            dragging.clear()
+        if dragging and event in (cv2.EVENT_LBUTTONDOWN, cv2.EVENT_MOUSEMOVE):
+            dragging[0].drag(x)
+            apply_sliders()
+
+    apply_sliders()
+    cv2.setMouseCallback(CAM_WIN, mouse)
 
     while True:
         ok, bgr = cap.read()
@@ -994,25 +1108,31 @@ def main() -> None:
             depth_img = cv2.resize(result[0], (bgr.shape[1], bgr.shape[0]), interpolation=cv2.INTER_LINEAR)
             shown_id, zones = result[1], result[2]
         canvas = depth_img.copy() if depth_img is not None else np.zeros_like(bgr)
+        metric = MODELS[worker.model_key] in METRIC
+        motor = None if belt is None else f"{belt.level}%" if belt.enabled else "off"
         if show_zones:
-            draw_zones(bgr, zones)
-            draw_zones(canvas, zones)
+            draw_zones(bgr, zones, motor)
+            draw_zones(canvas, zones, motor)
+        if belt is not None:
+            draw_motor_button(bgr, belt.enabled)
+        draw_sliders(bgr, [(s, f"{s.value:.0f}%" if s is strength
+                            else f"{s.value:.2f} m" + ("" if metric else "  (model 5 only)")) for s in sliders])
         cv2.imshow(CAM_WIN, bgr)
         name = MODELS[worker.model_key].split("/")[-1]
         speed = (f"{worker.fps:.1f} fps   model {worker.model_ms:.0f} ms"
                  if worker.fps is not None and worker.status == "running" else worker.status)
         mode = (f"3D: map, {worker.n_keyframes} keyframes" if worker.mode == "map" else "3D: live frame")
         lines = [f"{name}   {worker.res} px   smoothing {'on' if worker.smooth else 'off'}", speed, mode]
-        metric = MODELS[worker.model_key] in METRIC
         if metric:
             lines.append(f"metres, assuming a {engine.hfov:.0f}° field of view (--hfov)")
         if show_zones:
             threshold = worker.zone_metres if metric else worker.zone_near
             unit = " m" if metric else "x median depth"
-            lines.append(f"zones: alert < {threshold:.2f}{unit}, full strength at "
-                         f"{threshold * worker.zone_full:.2f}{unit}")
+            lines.append(f"zones: alert < {threshold:.2f}{unit}, " + (
+                f"motors at {belt.level}% while red" if belt is not None
+                else f"100% closeness at {threshold * worker.zone_full:.2f}{unit}"))
         if belt is not None:
-            lines.append(f"belt GPIO: {belt.status}")
+            lines.append(f"belt GPIO: {belt.status}, motors {'ON' if belt.enabled else 'OFF'}")
         if worker.note:
             lines.append(worker.note)
         draw_hud(canvas, lines, footer)
@@ -1047,6 +1167,14 @@ def main() -> None:
             hub.command({"clear": True})
         elif key == ord("z"):
             show_zones = not show_zones
+        elif key == ord("b") and belt is not None:
+            belt.set_enabled(not belt.enabled)
+        elif key in (ord("["), ord("]")) and strength is not None:
+            strength.nudge(5 if key == ord("]") else -5)
+            apply_sliders()
+        elif key in (ord("-"), ord("=")):
+            distance.nudge(0.05 if key == ord("=") else -0.05)
+            apply_sliders()
         try:
             if any(cv2.getWindowProperty(w, cv2.WND_PROP_VISIBLE) < 1 for w in (CAM_WIN, DEPTH_WIN)):
                 break

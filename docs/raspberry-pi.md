@@ -153,42 +153,46 @@ camera's own exposure and encoding before the frame reaches the Pi.
 ## Motor pins
 
 `tools/belt_gpio.py` runs on the Pi and drives one motor per belt zone from `live.py` on the laptop. A
-motor runs while its zone is red, and harder the closer the obstacle is. Its pin is switched with PWM,
-and is low while the zone is clear.
+motor runs while its zone is red, at the level of `live.py`'s Strength slider. Its pin is switched with PWM,
+or held high at 100%, and is low while the zone is clear.
 
 | Zone | GPIO | Header pin |
 |---|---|---|
-| Far-Left | 17 | 11 |
-| Left | 27 | 13 |
-| Near-Left | 22 | 15 |
-| Near-Right | 23 | 16 |
-| Right | 24 | 18 |
-| Far-Right | 25 | 22 |
+| Far-Left | 26 | 37 |
+| Left | 19 | 35 |
+| Near-Left | 13 | 33 |
+| Near-Right | 17 | 11 |
+| Right | 27 | 13 |
+| Far-Right | 22 | 15 |
 
-The left zones are on the header's odd-numbered column and the right zones on the even one. Ground pins
-9, 14 and 20 sit next to them. None of these pins is used by I2C, SPI or the UART, which are all
+All six are on the header's odd-numbered column: the left zones near the bottom (pins 33–37) and the
+right zones near the top (pins 11–15). Ground pins 9 and 39 sit next to them. Each motor was checked
+against its zone on the bench on 2026-11-30. None of these pins is used by I2C, SPI or the UART, which are all
 switched on, and all of them are pulled low at boot, so no motor runs before the program starts. GPIO 2
 and 3 wouldn't work: their I2C pull-ups hold them at 3.3 V.
 
 A pin supplies only a few mA, so it never powers a motor. The motors run through a ULN2803A driver
 module: eight Darlington switches with the base resistors and flyback diodes built in.
 
-- **Pin to input, with no resistor.** Connect GPIO 17 → 1B, 27 → 2B, 22 → 3B, 23 → 4B, 24 → 5B and
-  25 → 6B. 7B and 8B are spare. Each input draws about 1 mA at 3.3 V, which is enough to switch the
-  current of a coin motor.
-- **Motor + to the motor supply's +, motor − to the matching output (1C–6C).** An output connects to
-  ground while its input is high. It sinks current and doesn't supply voltage.
+- **Pin to input, with no resistor.** Each zone's GPIO goes to one of the inputs 1B–8B. Each input draws
+  about 1 mA at 3.3 V, which is enough to switch the current of a coin motor.
+- **Motor + to the motor supply's +, motor − to the output with the input's number** (input 3B switches
+  output 3C). An output connects to ground while its input is high. It sinks current and doesn't supply
+  voltage.
 - **COM to the motor supply's + as well.** This connects the built-in flyback diodes. Without it, nothing
   absorbs the voltage spike a motor makes when it switches off.
 - **GND to both the Pi's ground and the motor supply's −.** The inputs don't work without the shared
   ground.
-- **Use 5 V for the motors, not 3.3 V.** A Darlington drops about 1 V when on, so a 3.3 V supply leaves
-  about 2.3 V for a 3 V motor. 5 V leaves about 4 V, which is above the motor's rating, so full strength
-  is capped at 75% PWM (`--max-duty`), about 3 V on average. Take the 5 V from the power bank rather than
-  the Pi's 5 V pin, because the Pi already browns out on weak supplies (see [Power](#power)).
+- **Use 4 or 5 V for the motors, not 3.3 V.** A Darlington drops about 1 V when on, so a 3.3 V supply
+  leaves about 2.3 V for a 3 V motor. With 4 V, a pin held fully on (strength 100 with `--max-duty 100`)
+  gives the motor about 3 V; this is the bench setup used on 2026-11-30. 5 V leaves about 4 V, which is
+  above the motor's rating, so full strength is capped at 75% PWM (`--max-duty`), about 3 V on average.
+  Take the motor supply from the power bank or a bench supply rather than the Pi's 5 V pin, because the
+  Pi already browns out on weak supplies (see [Power](#power)).
 
 ```sh
-# on the Pi
+# on the Pi (with a 4 V motor supply, add --min-duty 1 --max-duty 100: the Strength slider's % is then
+# the duty, and 100% holds the pin high, about 3 V at the motor)
 setsid nohup ~/.local/bin/uv run ~/ME571-Final-Project/tools/belt_gpio.py > /tmp/belt_gpio.log 2>&1 < /dev/null &
 
 # on the laptop: a second tunnel, kept running (or add the -L to the camera's tunnel)
@@ -196,16 +200,27 @@ ssh -N -i ~/.ssh/id_ed25519_pi -L 8090:127.0.0.1:8090 hben09@raspberrypi.local
 uv run tools/live.py --source http://127.0.0.1:8080/stream --model 5 --hfov 93 --belt 127.0.0.1:8090
 ```
 
-- **Strength.** `live.py` gives each red zone a strength from 1 to 100. It's 1 at the alert distance
-  (`--zone-metres`, default 1.0 m) and rises in a straight line to 100 at `--zone-full` times that
-  distance (default 0.3, so 0.3 m) and closer. The zone's box shows it as a percentage. After each depth
-  frame `live.py` sends the six strengths, Far-Left first, for example `0 0 67 0 0 100`. The depth window
-  shows `belt GPIO: connected` while the link is up.
+- **Strength and distance.** Every red zone gets the same strength, 0 to 100: `--motor-strength`
+  (default 100) at the start, then whatever the camera window's Strength slider is set to. A zone turns
+  red when its nearest part is closer than the alert distance: `--zone-metres` (default 1.0 m) at the
+  start, then the Distance slider's value (0.10 to 3.00 m, with model 5). Click or drag along a slider,
+  or use `[` `]` for strength and `-` `=` for distance. Nothing is saved between runs. A red zone's box
+  shows the strength its motor gets, or `off`. After each depth frame `live.py` sends the six
+  strengths, Far-Left first, for example `0 0 60 0 0 60`. The depth window shows `belt GPIO: connected`
+  while the link is up.
+- **The motors start off.** Click `MOTORS OFF` at the top left of the camera window, or press `b`, to
+  turn them on. Clicking again turns them off and sets every pin low at once. While they're off,
+  `live.py` sends zeros, so the zones still show red but nothing runs. The depth window's `belt GPIO`
+  line shows the state. With `--no-view` there's no button, so the motors run from the start.
 - **PWM.** The program switches each motor 1000 times a second (`--freq`) with
   [lgpio](https://abyz.me.uk/lg/py_lgpio.html), whose timing runs in C. The motor is on for 40% of each
-  cycle at strength 1 (`--min-duty`), rising to 75% at strength 100 (`--max-duty`). 40% is a guess at
-  the least that still starts a coin motor, so tune both limits on the bench. Measured by sampling the
-  pins 600 times through the kernel, a requested 65% came out at 65% and 75% at 79%.
+  cycle at strength 1 (`--min-duty`), rising to 75% at strength 100 (`--max-duty`); with
+  `--min-duty 1 --max-duty 100` the duty is the strength itself. 40% is a guess at
+  the least that still starts a coin motor, so tune both limits on the bench: at 14–19% on the pin
+  from a 3 V supply, under 0.5 V at the motor, none of them moved. Sampled hundreds of thousands of times
+  on the pin, lgpio's PWM came out 0–5 points over what's asked, varying between runs and pins (14% read
+  13.7–18.7%, 75% read 75–80%), and 100% once read 96%. So the program holds a pin steady high for 100%,
+  which is exact every time.
 - **It doesn't need `sudo`.** `/dev/gpiochip4` belongs to `dialout`. `uv run` installs `lgpio` from the
   script's own header, so it doesn't need the project's environment, which doesn't install on the Pi.
   lgpio makes a notification pipe, `.lgd-nfy0`, which the program puts in `/tmp`.
