@@ -57,8 +57,14 @@ buzz.
 | Power | 5 V / 3 A, 10,000 mAh bank in a vented pocket enclosure | About 3–4 hours of use. A Pi 5 is rated for 5 V / 5 A; on weaker supplies it browned out (see [Risks](#risks)). |
 | Motors | 4× 3 V coin vibration motors, two on each hip, none at the front | Driven through a ULN2803A Darlington array module (eight channels, base resistors and flyback diodes built in); wiring in [raspberry-pi.md](raspberry-pi.md#motor-pins) |
 
-Signal chain (Fig. 1 of the pre-proposal): camera and ToF sensors → Raspberry Pi (object detection and
-distance mapping) → transistor drivers → vibration motors.
+Signal chain. In the pre-proposal (Fig. 1) the Pi did everything: camera and ToF sensors → Raspberry Pi
+(object detection and distance mapping) → transistor drivers → vibration motors. The image processing has
+since moved to a laptop ([changes](#changes-since-the-pre-proposal)), and the Pi doesn't process images:
+
+camera → Pi (streams it) → Wi-Fi → laptop (`tools/live.py`: depth, zones, a strength per zone) → Wi-Fi →
+Pi (`tools/belt_gpio.py`: PWM) → ULN2803A → vibration motors
+
+The ToF sensors will connect to the Pi. Merging their readings with the camera's isn't built yet.
 
 ## Validation
 
@@ -102,8 +108,10 @@ with the 5–10 fps the pre-proposal expected from YOLOv8n on a Pi 5.
 - **Belt-to-laptop link.** Camera frames now reach the laptop as an MJPEG stream over Wi-Fi from
   ustreamer on the Pi, through an SSH tunnel: about 65 ms from the Pi to the laptop at 640×360 with one
   viewer, but delay grows without limit at 1280×720, which needs more than the Wi-Fi carries
-  ([raspberry-pi.md](raspberry-pi.md#delay)). How zone distances get back to the Pi isn't decided. The
-  link's delay adds to every camera-based warning.
+  ([raspberry-pi.md](raspberry-pi.md#delay)). Zone strengths go back to the Pi the same way, through a
+  second SSH tunnel to `tools/belt_gpio.py` ([raspberry-pi.md](raspberry-pi.md#motor-pins)). The link's
+  delay adds to every camera-based warning, and Wi-Fi drops cut both directions at once. On 2026-11-30
+  the Pi's Wi-Fi stalled for about 45 s, and the motors stopped within a second, as designed.
 - **Which ToF sensor.** The pre-proposal text names the VL53L1X (one distance per sensor); its Fig. 1
   labels the VL53L5CX (an 8×8 grid of distances per sensor).
 - **Zone boundaries.** The pre-proposal doesn't give the angle each zone covers or how wide the central
