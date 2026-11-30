@@ -4,6 +4,8 @@
     uv run tools/live.py --model 1 --res 280
     uv run tools/live.py --model 5 --hfov 93 --no-mirror --source 1   # metres, belt camera (ELP, 93° wide)
     uv run tools/live.py --no-view --model 5 --hfov 75 --source 0  # log close zones, no windows
+    uv run tools/live.py --source http://127.0.0.1:8080/stream --model 5 --hfov 93 --belt 127.0.0.1:8090
+                                    # Pi's camera in, and each red zone runs its motor on the Pi
 
 Windows: the camera, the depth map with a speed readout, and a browser tab with the
 live 3D point cloud (http://127.0.0.1:8766). The 3D view has two modes:
@@ -23,6 +25,14 @@ gives metres: metres = focal length (pixels, at the model's input size) x output
 focal length comes from the camera's horizontal field of view, --hfov (default 75°, a guess:
 a wrong field of view scales every distance). With it the zones show metres and alert when
 their nearest part is closer than --zone-metres (default 1.0).
+
+Motor strength: a red zone's motor strength (the % in its box) rises from 1% at the alert
+distance to 100% at --zone-full (default 0.3) times it: 0.3 m with --zone-metres 1.0.
+
+Belt motors: with --belt HOST:PORT, every depth frame's zone strengths go to tools/belt_gpio.py
+on the belt's Pi, which drives one motor pin per zone with PWM, harder the higher the strength.
+Start it and an SSH tunnel to it first (docs/raspberry-pi.md). If the frames stop, the Pi sets
+every pin low.
 
 Keys (with the camera or depth window focused):
     1 2 3 4 5 switch model: SMALL, BASE, MONO-LARGE, LARGE-1.1, METRIC-LARGE (first switch loads it)
@@ -45,6 +55,8 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 import argparse
 import json
+import select
+import socket
 import struct
 import threading
 import time
@@ -98,6 +110,8 @@ ZONES = [
 ]
 ZONE_BAND = (0.35, 0.65)  # rows checked, as fractions of the image height: about waist height
 ZONE_PERCENTILE = 10      # a zone's distance is the depth of its nearest 10% of pixels
+ZONE_FULL = 0.3           # motor strength is full at this fraction of the alert distance (--zone-full)
+BELT_PROTOCOL = "2"       # tools/belt_gpio.py's PROTOCOL: a strength 0-100 per zone
 
 
 def nearest_multiple(x: int, p: int) -> int:
@@ -215,13 +229,21 @@ class Zone:
     near: float  # zone distance: metres if `metres`, else / frame median depth
     alert: bool
     metres: bool = False
+    level: float = 0.0  # motor strength: 0 when clear, then rising to 1 (full) as `near` shrinks
+
+    @property
+    def strength(self) -> int:
+        """Motor strength in percent, at least 1 while the zone alerts."""
+        return max(1, round(self.level * 100)) if self.alert else 0
 
 
-def zone_states(depth: np.ndarray, threshold: float, mirrored: bool, metres: bool = False) -> list[Zone]:
+def zone_states(depth: np.ndarray, threshold: float, mirrored: bool, metres: bool = False,
+                full: float = ZONE_FULL) -> list[Zone]:
     """Each zone's distance: in metres when the depth is metric, else relative to the frame's
     median depth. A zone alerts when its nearest part is closer than threshold (metres, or
-    x the median). depth is as displayed; when the display is mirrored, the camera's Left zone
-    is on the right of it."""
+    x the median), and its motor strength rises from 0 there to 1 at full x threshold.
+    depth is as displayed; when the display is mirrored, the camera's Left zone is on the
+    right of it."""
     h, w = depth.shape
     band = depth[int(h * ZONE_BAND[0]):int(h * ZONE_BAND[1])]
     unit = 1.0 if metres else max(float(np.median(depth)), 1e-6)
@@ -229,7 +251,8 @@ def zone_states(depth: np.ndarray, threshold: float, mirrored: bool, metres: boo
     for name, a, b in ZONES:
         x0, x1 = (1 - b, 1 - a) if mirrored else (a, b)
         near = float(np.percentile(band[:, int(w * x0):int(w * x1)], ZONE_PERCENTILE)) / unit
-        zones.append(Zone(name, x0, x1, near, near < threshold, metres))
+        level = min(max((threshold - near) / (threshold * (1 - full)), 0.0), 1.0)
+        zones.append(Zone(name, x0, x1, near, near < threshold, metres, level))
     return zones
 
 
@@ -285,6 +308,100 @@ def timestamped_log_path(log_directory: str) -> Path:
     directory = Path(log_directory)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     return directory / f"live_log_{timestamp}.txt"
+
+
+# ---------------------------------------------------------------------------
+# Belt motors: zone alerts to tools/belt_gpio.py on the Pi
+# ---------------------------------------------------------------------------
+
+def belt_address(text: str) -> tuple[str, int]:
+    host, _, port = text.rpartition(":")
+    if not port.isdigit():
+        raise argparse.ArgumentTypeError("expected HOST:PORT, e.g. 127.0.0.1:8090")
+    return host or "127.0.0.1", int(port)
+
+
+def fraction(text: str) -> float:
+    value = float(text)
+    if not 0 <= value < 1:
+        raise argparse.ArgumentTypeError("must be at least 0 and below 1")
+    return value
+
+
+class Belt(threading.Thread):
+    """Sends each depth frame's motor strengths to tools/belt_gpio.py on the Pi: a line with a
+    percentage per zone in ZONES order, e.g. "0 0 45 0 0 100". Runs off the model thread so a
+    slow link never holds up the depth, and reconnects by itself. The Pi sets every pin low
+    when the lines stop."""
+
+    def __init__(self, address: tuple[str, int]):
+        super().__init__(daemon=True)
+        self.address = address
+        self.status = "connecting..."
+        self.cond = threading.Condition()
+        self.levels, self.seq = "", 0
+
+    def update(self, zones: list[Zone]) -> None:
+        with self.cond:
+            self.levels = " ".join(str(z.strength) for z in zones)
+            self.seq += 1
+            self.cond.notify()
+
+    def set_status(self, status: str) -> None:
+        if status != self.status:
+            print(f"belt GPIO: {status}", flush=True)
+        self.status = status
+
+    def connect(self) -> socket.socket | None:
+        host, port = self.address
+        try:
+            sock = socket.create_connection(self.address, timeout=2.0)
+            hello = sock.recv(64).decode(errors="replace").split()
+        except OSError as e:
+            self.set_status(f"not connected to {host}:{port} ({e.strerror or type(e).__name__})")
+            return None
+        expected = ["belt-gpio", BELT_PROTOCOL, str(len(ZONES))]
+        if hello != expected:
+            sock.close()
+            if not hello:
+                self.set_status("no answer from tools/belt_gpio.py: is it running on the Pi?")
+            elif hello[0] == "belt-gpio":
+                self.set_status(f"tools/belt_gpio.py on the Pi doesn't match this live.py "
+                                f"({' '.join(hello)!r}, expected {' '.join(expected)!r}): copy the current one over")
+            else:
+                self.set_status(f"unexpected answer {' '.join(hello)!r}")
+            return None
+        self.set_status(f"connected to {host}:{port}")
+        return sock
+
+    @staticmethod
+    def alive(sock: socket.socket) -> bool:
+        """False once the Pi has hung up, as its watchdog does when the frames pause."""
+        try:
+            return not select.select([sock], [], [], 0)[0] or bool(sock.recv(64))
+        except OSError:
+            return False
+
+    def run(self) -> None:
+        sock, sent = None, 0
+        while True:
+            with self.cond:
+                self.cond.wait_for(lambda sent=sent: self.seq != sent)
+                levels, sent = self.levels, self.seq
+            if sock is not None and not self.alive(sock):
+                sock.close()
+                sock = None
+            if sock is None:
+                sock = self.connect()
+                if sock is None:
+                    time.sleep(1.0)  # retry at most once a second
+                    continue
+            try:
+                sock.sendall(f"{levels}\n".encode())
+            except OSError as e:
+                sock.close()
+                sock = None
+                self.set_status(f"lost the connection ({e.strerror or type(e).__name__}), reconnecting")
 
 
 def to4(ext: np.ndarray) -> np.ndarray:
@@ -441,7 +558,9 @@ class Worker(threading.Thread):
         self.mode = "live"
         self.zone_near = 0.5       # alert threshold, as a fraction of the frame's median depth
         self.zone_metres = 1.0     # alert threshold in metres, for metric models
+        self.zone_full = ZONE_FULL  # full motor strength at this fraction of the threshold
         self.mirrored = False      # whether submitted frames are mirrored
+        self.belt: Belt | None = None  # gets every frame's zone alerts, for the Pi's motor pins
         self.lock = threading.Lock()
         self.frame = None
         self.frame_id = 0
@@ -550,13 +669,16 @@ class Worker(threading.Thread):
                 ms = (time.perf_counter() - t0) * 1000
                 vis = self.engine.colourise(depth, smooth)
                 metric = name in METRIC
-                zones = zone_states(depth, self.zone_metres if metric else self.zone_near, self.mirrored, metric)
+                zones = zone_states(depth, self.zone_metres if metric else self.zone_near, self.mirrored, metric,
+                                    self.zone_full)
             except Exception as e:  # show it in the window instead of silently freezing
                 self.status = f"error: {type(e).__name__}: {e}"[:90]
                 print(self.status, flush=True)
                 last_id, active = fid, None
                 time.sleep(0.5)
                 continue
+            if self.belt is not None:
+                self.belt.update(zones)
             now = time.perf_counter()
             if last_done is not None:
                 inst = 1.0 / max(now - last_done, 1e-6)
@@ -605,7 +727,8 @@ def draw_zones(img: np.ndarray, zones: list[Zone]) -> None:
         x0, x1 = int(w * z.x0), int(w * z.x1) - 1
         colour = (0, 0, 255) if z.alert else (230, 230, 230)
         cv2.rectangle(img, (x0, y0), (x1, y1), colour, 3 if z.alert else 1)
-        for text, y in ((z.name, y1 - 34), (f"{z.near:.2f}{' m' if z.metres else ''}", y1 - 10)):
+        reading = f"{z.near:.2f}{' m' if z.metres else ''}" + (f"  {z.strength}%" if z.alert else "")
+        for text, y in ((z.name, y1 - 34), (reading, y1 - 10)):
             cv2.putText(img, text, (x0 + 8, y), font, 0.6, (0, 0, 0), 4, cv2.LINE_AA)
             cv2.putText(img, text, (x0 + 8, y), font, 0.6, colour, 2 if z.alert else 1, cv2.LINE_AA)
 
@@ -670,7 +793,7 @@ def headless(args, engine: DepthEngine) -> None:
         step = worker.map_step if args.mode == "map" and args.model in HAS_POSE else worker.live_step
         depth, pts, cols, pose, chunk, path_point = step(name, x, colours)
         engine.colourise(depth, args.smooth)
-        for z in zone_states(depth, args.zone_metres if metric else args.zone_near, False, metric):
+        for z in zone_states(depth, args.zone_metres if metric else args.zone_near, False, metric, args.zone_full):
             alerts[z.name] += z.alert
             nearest[z.name].append(z.near)
         if pts is not None:
@@ -690,7 +813,7 @@ def headless(args, engine: DepthEngine) -> None:
         f"{k} {alerts[k]} ({unit[1]} {np.min(v):.2f}-{np.max(v):.2f}{unit[0]})" for k, v in nearest.items()))
 
 
-def run_no_view(args, engine: DepthEngine, zone_config: dict) -> None:
+def run_no_view(args, engine: DepthEngine, zone_config: dict, belt: Belt | None = None) -> None:
     """Run continuously without OpenCV windows and append triggered quadrant events."""
     if MODELS[args.model] not in METRIC:
         raise SystemExit(
@@ -703,6 +826,8 @@ def run_no_view(args, engine: DepthEngine, zone_config: dict) -> None:
     worker = Worker(engine, hub, args.model, args.res, args.smooth, publish_3d=False)
     worker.mode = "live"
     worker.mirrored = args.mirror and args.source.isdigit()
+    worker.zone_near, worker.zone_metres, worker.zone_full = args.zone_near, args.zone_metres, args.zone_full
+    worker.belt = belt
     worker.start()
 
     log_path = timestamped_log_path(zone_config["log_directory"])
@@ -799,20 +924,29 @@ def main() -> None:
                    help="a belt zone alerts when its nearest part is closer than F x the frame's median depth")
     p.add_argument("--zone-metres", type=float, default=1.0, metavar="M",
                    help="with the metric model, a zone alerts when its nearest part is closer than M metres")
+    p.add_argument("--zone-full", type=fraction, default=ZONE_FULL, metavar="F",
+                   help="motor strength is full when a zone's nearest part is at F x the alert distance "
+                        "(default: %(default)s, so 0.3 m with --zone-metres 1.0)")
     p.add_argument("--no-zones", dest="zones", action="store_false", help="start with the belt zones hidden")
     p.add_argument("--headless", type=int, metavar="N", help="process N frames without windows and print timing")
     p.add_argument("--no-view", action="store_true", help="run without camera/depth windows")
     p.add_argument("--config", default="zone_config.json",
                    help="JSON file containing distance bands and event-log settings")
+    p.add_argument("--belt", type=belt_address, metavar="HOST:PORT",
+                   help="send zone alerts to tools/belt_gpio.py on the Pi, e.g. 127.0.0.1:8090 through the SSH tunnel")
     args = p.parse_args()
     zone_config = load_zone_config(args.config)
+    belt = None
+    if args.belt and not args.headless:
+        belt = Belt(args.belt)
+        belt.start()
 
     device = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
     engine = DepthEngine(device, args.hfov)
     print(f"loading {MODELS[args.model]} on {device}", flush=True)
     engine.model(MODELS[args.model])
     if args.no_view:
-        return run_no_view(args, engine, zone_config)
+        return run_no_view(args, engine, zone_config, belt)
     if args.headless:
         return headless(args, engine)
 
@@ -822,6 +956,8 @@ def main() -> None:
     worker.mode = args.mode
     mirror = args.mirror and args.source.isdigit()
     worker.zone_near, worker.zone_metres, worker.mirrored = args.zone_near, args.zone_metres, mirror
+    worker.zone_full = args.zone_full
+    worker.belt = belt
     worker.start()
     if args.web:
         serve(hub, args.port)
@@ -871,14 +1007,18 @@ def main() -> None:
         if metric:
             lines.append(f"metres, assuming a {engine.hfov:.0f}° field of view (--hfov)")
         if show_zones:
-            lines.append(f"zones: alert < {worker.zone_metres:.2f} m" if metric
-                         else f"zones: alert < {worker.zone_near:.2f}x median depth")
+            threshold = worker.zone_metres if metric else worker.zone_near
+            unit = " m" if metric else "x median depth"
+            lines.append(f"zones: alert < {threshold:.2f}{unit}, full strength at "
+                         f"{threshold * worker.zone_full:.2f}{unit}")
+        if belt is not None:
+            lines.append(f"belt GPIO: {belt.status}")
         if worker.note:
             lines.append(worker.note)
         draw_hud(canvas, lines, footer)
         cv2.imshow(DEPTH_WIN, canvas)
         if time.perf_counter() - last_log > 5:
-            alerting = ", ".join(z.name for z in zones if z.alert) or "none"
+            alerting = ", ".join(f"{z.name} {z.strength}%" for z in zones if z.alert) or "none"
             dists = "; nearest: " + ", ".join(f"{z.name} {z.near:.2f} m" for z in zones) if zones and zones[0].metres else ""
             print(f"{name} {worker.res}px smoothing {'on' if worker.smooth else 'off'} {mode}: {speed}; "
                   f"zone alerts: {alerting}{dists}", flush=True)

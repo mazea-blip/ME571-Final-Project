@@ -2,7 +2,7 @@
 
 The belt's Raspberry Pi: how it is set up, how its camera reaches a laptop, and what was measured on
 2026-11-23. The depth model runs on the laptop ([design](design.md#changes-since-the-pre-proposal)); the Pi
-streams the camera and will handle the ToF sensors and the motors. Running DA3 on the Pi was tried and
+streams the camera, drives the motor pins and will handle the ToF sensors. Running DA3 on the Pi was tried and
 dropped, see [DA3 on the Pi](#da3-on-the-pi-tried-and-dropped).
 
 ## The board
@@ -150,6 +150,74 @@ camera's own exposure and encoding before the frame reaches the Pi.
 - **The tunnel costs nothing measurable.** Serving the stream straight to the network wasn't faster, so
   the stream stays private behind SSH.
 
+## Motor pins
+
+`tools/belt_gpio.py` runs on the Pi and drives one motor per belt zone from `live.py` on the laptop. A
+motor runs while its zone is red, and harder the closer the obstacle is. Its pin is switched with PWM,
+and is low while the zone is clear.
+
+| Zone | GPIO | Header pin |
+|---|---|---|
+| Far-Left | 17 | 11 |
+| Left | 27 | 13 |
+| Near-Left | 22 | 15 |
+| Near-Right | 23 | 16 |
+| Right | 24 | 18 |
+| Far-Right | 25 | 22 |
+
+The left zones are on the header's odd-numbered column and the right zones on the even one. Ground pins
+9, 14 and 20 sit next to them. None of these pins is used by I2C, SPI or the UART, which are all
+switched on, and all of them are pulled low at boot, so no motor runs before the program starts. GPIO 2
+and 3 wouldn't work: their I2C pull-ups hold them at 3.3 V.
+
+A pin supplies only a few mA, so it never powers a motor. The motors run through a ULN2803A driver
+module: eight Darlington switches with the base resistors and flyback diodes built in.
+
+- **Pin to input, with no resistor.** Connect GPIO 17 → 1B, 27 → 2B, 22 → 3B, 23 → 4B, 24 → 5B and
+  25 → 6B. 7B and 8B are spare. Each input draws about 1 mA at 3.3 V, which is enough to switch the
+  current of a coin motor.
+- **Motor + to the motor supply's +, motor − to the matching output (1C–6C).** An output connects to
+  ground while its input is high. It sinks current and doesn't supply voltage.
+- **COM to the motor supply's + as well.** This connects the built-in flyback diodes. Without it, nothing
+  absorbs the voltage spike a motor makes when it switches off.
+- **GND to both the Pi's ground and the motor supply's −.** The inputs don't work without the shared
+  ground.
+- **Use 5 V for the motors, not 3.3 V.** A Darlington drops about 1 V when on, so a 3.3 V supply leaves
+  about 2.3 V for a 3 V motor. 5 V leaves about 4 V, which is above the motor's rating, so full strength
+  is capped at 75% PWM (`--max-duty`), about 3 V on average. Take the 5 V from the power bank rather than
+  the Pi's 5 V pin, because the Pi already browns out on weak supplies (see [Power](#power)).
+
+```sh
+# on the Pi
+setsid nohup ~/.local/bin/uv run ~/ME571-Final-Project/tools/belt_gpio.py > /tmp/belt_gpio.log 2>&1 < /dev/null &
+
+# on the laptop: a second tunnel, kept running (or add the -L to the camera's tunnel)
+ssh -N -i ~/.ssh/id_ed25519_pi -L 8090:127.0.0.1:8090 hben09@raspberrypi.local
+uv run tools/live.py --source http://127.0.0.1:8080/stream --model 5 --hfov 93 --belt 127.0.0.1:8090
+```
+
+- **Strength.** `live.py` gives each red zone a strength from 1 to 100. It's 1 at the alert distance
+  (`--zone-metres`, default 1.0 m) and rises in a straight line to 100 at `--zone-full` times that
+  distance (default 0.3, so 0.3 m) and closer. The zone's box shows it as a percentage. After each depth
+  frame `live.py` sends the six strengths, Far-Left first, for example `0 0 67 0 0 100`. The depth window
+  shows `belt GPIO: connected` while the link is up.
+- **PWM.** The program switches each motor 1000 times a second (`--freq`) with
+  [lgpio](https://abyz.me.uk/lg/py_lgpio.html), whose timing runs in C. The motor is on for 40% of each
+  cycle at strength 1 (`--min-duty`), rising to 75% at strength 100 (`--max-duty`). 40% is a guess at
+  the least that still starts a coin motor, so tune both limits on the bench. Measured by sampling the
+  pins 600 times through the kernel, a requested 65% came out at 65% and 75% at 79%.
+- **It doesn't need `sudo`.** `/dev/gpiochip4` belongs to `dialout`. `uv run` installs `lgpio` from the
+  script's own header, so it doesn't need the project's environment, which doesn't install on the Pi.
+  lgpio makes a notification pipe, `.lgd-nfy0`, which the program puts in `/tmp`.
+- **Every pin goes low when the link stops.** That happens when nothing has come for 1 s (`--watchdog`),
+  when `live.py` quits or disconnects, and when the program is stopped (`pkill -f '[b]elt_gpio.py'`; the
+  brackets stop it matching an SSH command that contains the name). So a frozen view or a dropped Wi-Fi
+  link can't leave a motor running. After such a pause, `live.py` reconnects by itself.
+- **Each motor starting or stopping is logged** in `/tmp/belt_gpio.log`, for example
+  `11:36:00.128 on: Near-Right 73 (duty 65%), Right 100 (duty 75%)`.
+- **`--test` checks the wiring without the laptop.** It ramps each zone's motor from weak to full over
+  2 s, Far-Left to Far-Right. Stop the server first, because only one program can hold the pins.
+
 ## DA3 on the Pi (tried and dropped)
 
 DA3-SMALL at 280 px took about 0.93 s per frame on the Pi's CPU (1.1 fps), compared with 40 ms on the
@@ -178,5 +246,5 @@ What it took, for the record:
 - `~/ME571-Final-Project`: a clone of this repo.
 - `~/me571-venv`: the DA3 environment above, no longer used.
 - `uv` in `~/.local/bin`; `ustreamer` and `v4l-utils` from apt.
-- Nothing runs at boot apart from the stock Ubuntu services: the camera settings and ustreamer above have
-  to be started by hand after each restart.
+- Nothing runs at boot apart from the stock Ubuntu services: the camera settings, ustreamer and
+  `belt_gpio.py` above have to be started by hand after each restart.
