@@ -9,12 +9,13 @@ On the Pi:
     uv run tools/belt_gpio.py --test    # ramp each zone's motor from weak to full, in order
 
 live.py runs on the laptop and reaches this through an SSH tunnel (docs/raspberry-pi.md). After
-each depth frame it sends a strength from 0 to 100 per zone: 0 while the zone is clear, and
-its Strength slider's level while the zone is red. Each zone's pin drives its motor with PWM,
-switching it --freq times a second and on for a share of each cycle (the duty cycle) that goes
-from --min-duty at strength 1 to --max-duty at 100. Each pin's PWM runs from start to finish and
-only its duty changes, 0% while the motor is off: stopping lgpio's PWM and starting it again, over
-and over, made every pin's PWM go dead after a minute or two of use (Motors.set).
+each depth frame it sends what each zone's motor should do: off, steady at a strength from 1 to
+100, or pulsing at that strength, on for ON ms then off for OFF ms, over and over. The pulses are
+timed here, not on the laptop, so Wi-Fi delays don't make them uneven. While a motor is on, its
+pin is switched with PWM, --freq times a second and on for a share of each cycle (the duty cycle)
+that goes from --min-duty at strength 1 to --max-duty at 100. Each pin's PWM runs from start to
+finish and only its duty changes, 0% while the motor is off: stopping lgpio's PWM and starting it
+again, over and over, made every pin's PWM go dead after a minute or two of pulsing (Motors.set).
 
     Zone        GPIO  Header pin
     Far-Left    26    37
@@ -42,7 +43,12 @@ import lgpio  # noqa: E402
 
 ZONES = ["Far-Left", "Left", "Near-Left", "Near-Right", "Right", "Far-Right"]  # tools/live.py's order
 PINS = [26, 19, 13, 17, 27, 22]  # BCM GPIO numbers, one per zone
-PROTOCOL = "2"  # 1 was on/off; 2 sends a strength per zone. Must match tools/live.py.
+PROTOCOL = "3"  # 1 was on/off; 2 a strength per zone; 3 adds pulses. Must match tools/live.py.
+TICK = 0.005    # seconds between pulse checks: pulse edges land within about this of their time
+MAX_MS = 60000  # longest pulse part accepted, in ms
+
+
+Plan = tuple[int, int, int]  # one motor: (strength 0-100, on ms, off ms); off 0 means steady
 
 
 def log(msg: str) -> None:
@@ -76,6 +82,8 @@ class Motors:
             lgpio.tx_pwm(self.handle, pin, freq, 0)  # runs until close(), at 0% while the motor is off
         self.off = (0,) * len(pins)
         self.levels = self.off
+        self.plan: tuple[Plan, ...] = ((0, 0, 0),) * len(pins)  # what live.py asked each motor to do
+        self.phase: list[tuple[bool, float] | None] = [None] * len(pins)  # pulsing: (in the on part, since)
 
     def duty(self, level: int) -> float:
         """Strength 0-100 to duty cycle in percent: 0 is off, 1 is --min-duty, 100 is --max-duty."""
@@ -102,9 +110,32 @@ class Motors:
             done[i] = new
         self.levels = tuple(done)
 
-    def describe(self, levels: tuple[int, ...]) -> str:
-        return ", ".join(f"{zone} {level} (duty {self.duty(level):.0f}%)"
-                         for zone, level in zip(ZONES, levels) if level) or "none"
+    def follow(self, plan: tuple[Plan, ...]) -> None:
+        """Take live.py's newest plan. A motor that wasn't pulsing starts on the on part, and one
+        that keeps pulsing keeps its rhythm, with the new on and off times from now on."""
+        for i, (level, _, off) in enumerate(plan):
+            if not level or not off:
+                self.phase[i] = None
+        self.plan = plan
+        self.tick(time.monotonic())
+
+    def tick(self, now: float) -> None:
+        """Set each pin for this moment of its plan: off, steady, or the on or off part of a pulse."""
+        levels = []
+        for i, (level, on, off) in enumerate(self.plan):
+            if level and off:
+                lit, since = self.phase[i] or (True, now)
+                if now - since >= (on if lit else off) / 1000:
+                    lit, since = not lit, now
+                self.phase[i] = (lit, since)
+                level = level if lit else 0
+            levels.append(level)
+        self.set(tuple(levels))
+
+    def describe(self, plan: tuple[Plan, ...]) -> str:
+        return ", ".join(f"{zone} {level} (duty {self.duty(level):.0f}%"
+                         + (f", {on}/{off} ms" if off else "") + ")"
+                         for zone, (level, on, off) in zip(ZONES, plan) if level) or "none"
 
     def close(self) -> None:
         """Every pin to 0%, then stop the PWM and hold the pins low."""
@@ -121,13 +152,23 @@ class Motors:
         lgpio.gpiochip_close(self.handle)
 
 
-def parse(line: bytes, n: int) -> tuple[int, ...] | None:
-    """A line of n strengths 0-100, e.g. b"0 0 45 0 0 100"; None if it isn't one."""
+def parse(line: bytes, n: int) -> tuple[Plan, ...] | None:
+    """A line with a plan for each of the n motors, e.g. b"0 0 45/100/900 0 0 100": 0 is off, a
+    strength 1-100 alone is steady, and STRENGTH/ON/OFF pulses, on for ON ms and off for OFF ms.
+    None if it isn't one."""
     parts = line.split()
-    if len(parts) != n or not all(p.isdigit() for p in parts):
+    if len(parts) != n:
         return None
-    levels = tuple(int(p) for p in parts)
-    return levels if max(levels) <= 100 else None
+    plan = []
+    for part in parts:
+        nums = part.split(b"/")
+        if len(nums) not in (1, 3) or not all(x.isdigit() for x in nums):
+            return None
+        level, on, off = (int(nums[0]), 0, 0) if len(nums) == 1 else map(int, nums)
+        if level > 100 or on > MAX_MS or off > MAX_MS or (off and not on):
+            return None
+        plan.append((level, on, off))
+    return tuple(plan)
 
 
 def serve(motors: Motors, host: str, port: int, watchdog: float) -> None:
@@ -139,26 +180,38 @@ def serve(motors: Motors, host: str, port: int, watchdog: float) -> None:
             log("live.py connected")
             reason = "live.py disconnected"
             with conn:
-                conn.settimeout(watchdog)
+                conn.settimeout(TICK)  # wake up often enough to time the pulses
                 try:
                     conn.sendall(f"belt-gpio {PROTOCOL} {n}\n".encode())
-                    buf = b""
-                    while data := conn.recv(256):
-                        *lines, buf = (buf + data).split(b"\n")
-                        buf = buf[-256:]
-                        for line in reversed(lines):  # only the newest complete line matters
-                            levels = parse(line, n)
-                            if levels is not None:
-                                was_on = [bool(x) for x in motors.levels]
-                                motors.set(levels)
-                                if [bool(x) for x in levels] != was_on:  # log when a motor starts or stops
-                                    log(f"on: {motors.describe(levels)}")
+                    buf, last = b"", time.monotonic()
+                    while True:
+                        try:
+                            data = conn.recv(256)
+                        except TimeoutError:
+                            data = None
+                        else:
+                            if not data:
                                 break
-                except TimeoutError:
-                    reason = f"nothing from live.py for {watchdog:g} s"
+                        now = time.monotonic()
+                        if data:
+                            last = now
+                            *lines, buf = (buf + data).split(b"\n")
+                            buf = buf[-256:]
+                            for line in reversed(lines):  # only the newest complete line matters
+                                plan = parse(line, n)
+                                if plan is not None:
+                                    was = [(level, bool(off)) for level, _, off in motors.plan]
+                                    motors.follow(plan)
+                                    if [(level, bool(off)) for level, _, off in plan] != was:
+                                        log(f"on: {motors.describe(plan)}")  # a motor started, stopped or changed
+                                    break
+                        elif now - last > watchdog:
+                            reason = f"nothing from live.py for {watchdog:g} s"
+                            break
+                        motors.tick(now)
                 except OSError as e:
                     reason = f"connection error ({e})"
-            motors.set(motors.off)
+            motors.follow(((0, 0, 0),) * n)
             log(f"{reason}: all pins low")
 
 

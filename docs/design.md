@@ -61,7 +61,7 @@ Signal chain. In the pre-proposal (Fig. 1) the Pi did everything: camera and ToF
 (object detection and distance mapping) → transistor drivers → vibration motors. The image processing has
 since moved to a laptop ([changes](#changes-since-the-pre-proposal)), and the Pi doesn't process images:
 
-camera → Pi (streams it) → Wi-Fi → laptop (`tools/live.py`: depth, zones, a strength per zone) → Wi-Fi →
+camera → Pi (streams it) → Wi-Fi → laptop (`tools/live.py`: depth, zones, a strength and pulse rate per zone) → Wi-Fi →
 Pi (`tools/belt_gpio.py`: PWM) → ULN2803A → vibration motors
 
 The ToF sensors will connect to the Pi. Merging their readings with the camera's isn't built yet.

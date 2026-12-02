@@ -203,22 +203,34 @@ uv run tools/live.py --source http://127.0.0.1:8080/stream --model 5 --hfov 93 -
 `tools/belt_view.sh` on the laptop does these steps, and the camera stream's above, in one go. It starts ustreamer and
 `belt_gpio.py` on the Pi if they aren't running (with the default duty), prints the 5 V rail and
 `get_throttled`, opens one tunnel for ports 8080 and 8090 and runs `live.py` with the motors off, Strength at
-40% and no browser 3D view. It refuses `--no-view`, which would run the motors from the start, and stops if
+40%, the alert distance at 1.5 m and no browser 3D view. It refuses `--no-view`, which would run the motors from the start, and stops if
 another `live.py` is already connected to `belt_gpio.py`, which serves one at a time. On quit it
 closes the tunnel it opened (it reuses one that's already open) and leaves the Pi's programs running. `PI_HOST` and `PI_KEY` override the SSH host and key.
 
-- **Strength and distance.** Every red zone gets the same strength, 0 to 100: `--motor-strength`
+- **Strength and distance.** Every motor runs at the same strength, 0 to 100: `--motor-strength`
   (default 100) at the start, then whatever the camera window's Strength slider is set to. A zone turns
   red when its nearest part is closer than the alert distance: `--zone-metres` (default 1.0 m) at the
   start, then the Distance slider's value (0.10 to 3.00 m, with model 5). Click or drag along a slider,
-  or use `[` `]` for strength and `-` `=` for distance. Nothing is saved between runs. A red zone's box
-  shows the strength its motor gets, or `off`. After each depth frame `live.py` sends the six
-  strengths, Far-Left first, for example `0 0 60 0 0 60`. The depth window shows `belt GPIO: connected`
-  while the link is up.
+  or use `[` `]` for strength and `-` `=` for distance. Nothing is saved between runs. The depth window
+  shows `belt GPIO: connected` while the link is up.
+- **Pulses.** A red zone's motor pulses: on for 0.1 s (`--pulse-on`), once every 1.5 s (`--pulse-slow`)
+  at the alert distance. The time from one pulse to the next shrinks in step with the distance, so
+  halfway between the alert distance and 0.1 m it's halfway between 1.5 s and 0.1 s, and at 0.1 m
+  (`--pulse-solid`) and closer the motor runs steady. A red zone's box shows its strength and that time,
+  for example `40%, 0.8 s`, or `40%, steady`. With a model other than 5 there are no metres, so the
+  zone's closeness sets the pulse rate instead. After each depth frame `live.py` sends a plan for each
+  motor, Far-Left first: `0` for off, a strength alone for steady, or `STRENGTH/ON/OFF` with the on and
+  off times in ms for pulses, for example `0 0 40/100/700 0 0 40`. `belt_gpio.py` times the pulses
+  itself, so delays on the link don't make them uneven. The two programs must be the same version
+  (protocol 3): with an older `belt_gpio.py` on the Pi, the depth window says they don't match.
 - **The motors start off.** Click `MOTORS OFF` at the top left of the camera window, or press `b`, to
   turn them on. Clicking again turns them off and sets every pin low at once. While they're off,
-  `live.py` sends zeros, so the zones still show red but nothing runs. The depth window's `belt GPIO`
-  line shows the state. With `--no-view` there's no button, so the motors run from the start.
+  `live.py` sends zeros for them, so the zones still show red but nothing runs. The depth window's
+  `belt GPIO` line shows the state. With `--no-view` there's no button, so the motors run from the start.
+- **A motor by hand.** Click a zone's box in the camera window to run its motor steady at the Strength
+  slider's level, whether MOTORS is on or off. The box turns green and shows `40% by hand`, and the
+  depth window's `belt GPIO` line lists it. Click it again to stop it; turning MOTORS off stops these
+  too. The zones have to be showing (`z`).
 - **PWM.** The program switches each motor 1000 times a second (`--freq`) with
   [lgpio](https://abyz.me.uk/lg/py_lgpio.html), whose timing runs in C. The motor is on for 40% of each
   cycle at strength 1 (`--min-duty`), rising to 75% at strength 100 (`--max-duty`); with
@@ -242,8 +254,10 @@ closes the tunnel it opened (it reuses one that's already open) and leaves the P
   when `live.py` quits or disconnects, and when the program is stopped (`pkill -f '[b]elt_gpio.py'`; the
   brackets stop it matching an SSH command that contains the name). So a frozen view or a dropped Wi-Fi
   link can't leave a motor running. After such a pause, `live.py` reconnects by itself.
-- **Each motor starting or stopping is logged** in `/tmp/belt_gpio.log`, for example
-  `11:36:00.128 on: Near-Right 73 (duty 65%), Right 100 (duty 75%)`.
+- **Each motor starting, stopping, changing strength or switching between pulsing and steady is
+  logged** in `/tmp/belt_gpio.log`, for example
+  `13:15:32.008 on: Far-Left 40 (duty 22%, 100/700 ms), Right 40 (duty 22%)`: Far-Left pulsing, on
+  100 ms and off 700 ms at that moment, and Right steady. A change in pulse rate alone isn't logged.
 - **`--test` checks the wiring without the laptop.** It ramps each zone's motor from weak to full over
   2 s, Far-Left to Far-Right. Stop the server first, because only one program can hold the pins.
 

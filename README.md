@@ -52,12 +52,13 @@ uv run tools/live.py --source http://127.0.0.1:8080/stream --model 5 --hfov 93 -
 
 The last two lines need the Pi's camera stream and an SSH tunnel; see
 [docs/raspberry-pi.md](docs/raspberry-pi.md#streaming-the-camera-to-the-laptop). With `--belt`, each zone
-that turns red runs its motor on the Pi, through `tools/belt_gpio.py` running there. The motors start
-off: the camera window has a MOTORS button, a Strength slider for the motor level and a Distance slider
-for the alert distance; see [docs/raspberry-pi.md](docs/raspberry-pi.md#motor-pins).
+that turns red pulses its motor on the Pi, through `tools/belt_gpio.py` running there: slowly at the
+alert distance, faster as it gets closer, and steady at 0.1 m. The motors start off: the camera window
+has a MOTORS button, a Strength slider for the motor level and a Distance slider for the alert
+distance, and clicking a zone runs its motor by hand; see [docs/raspberry-pi.md](docs/raspberry-pi.md#motor-pins).
 
 `tools/belt_view.sh` does all of that in one step: it starts whatever isn't running on the Pi, opens the
-tunnel and runs the last line with Strength at 40% and no browser 3D view. The motors stay off until you
+tunnel and runs the last line with Strength at 40%, the alert distance at 1.5 m and no browser 3D view. The motors stay off until you
 click MOTORS. Options after it go to `live.py`.
 
 ## Headless quadrant logging
@@ -105,8 +106,9 @@ pixels at the model's input size. The focal length comes from the camera's horiz
 factor, so check against a tape measure. With it, the zones show metres and alert when their nearest part
 is closer than `--zone-metres` (default 1.0).
 
-A red zone also shows its motor strength, a percentage that rises from 1% at the alert distance to 100%
-at `--zone-full` (default 0.3) times it: 0.3 m with the metric model's defaults.
+Without `--belt`, a red zone also shows its closeness, a percentage that rises from 1% at the alert
+distance to 100% at `--zone-full` (default 0.3) times it: 0.3 m with the metric model's defaults. With
+`--belt` it shows what its motor is doing instead.
 
 ## Depth maps and short clips
 

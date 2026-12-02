@@ -11,7 +11,9 @@
 #   2. Opens one SSH tunnel for the stream (port 8080) and the motor link (8090), unless one is open.
 #      If another live.py is already connected to belt_gpio.py, it stops there: that one has the motors.
 #   3. Runs live.py with --belt and without the browser 3D view. The motors start OFF and Strength at
-#      40%; nothing runs until you turn them on. --no-view is refused: it runs the motors from the start.
+#      40%; nothing runs until you turn them on, or click a zone to run its motor by hand. Red zones
+#      pulse from 1.5 m (--zone-metres 1.5), faster as they get closer, and run steady at 0.1 m.
+#      --no-view is refused: it runs the motors from the start.
 # On quit the tunnel closes. The Pi's programs keep running for next time, and belt_gpio.py sets every
 # pin low as soon as live.py disconnects.
 
@@ -58,7 +60,7 @@ for _ in $(seq 60); do
 done
 listening 8080 || { echo "  the camera stream didn't start: /tmp/ustreamer.log on the Pi says"; tail -5 /tmp/ustreamer.log; exit 1; }
 listening 8090 || { echo "  the motor program didn't start: /tmp/belt_gpio.log on the Pi says"; tail -5 /tmp/belt_gpio.log; exit 1; }
-echo "  motor program: $(grep -m1 -o 'PWM.*' /tmp/belt_gpio.log)"
+echo "  motor program: $(grep -o 'PWM.*' /tmp/belt_gpio.log | tail -1)"
 if ss -Htn state established '( sport = :8090 )' | grep -q .; then
   echo "  another live.py is already connected to the motor program, and it takes one at a time:"
   echo "  quit that viewer first (a second one couldn't drive the motors and would slow the stream)"
@@ -100,4 +102,4 @@ camera_online || { echo "the camera isn't online: see /tmp/ustreamer.log on the 
 echo "viewer: motors OFF; click MOTORS at the top left of the camera window, or press b, to turn them on"
 cd "$(dirname "$0")/.."
 uv run tools/live.py --source http://127.0.0.1:8080/stream --model 5 --hfov 93 \
-  --belt 127.0.0.1:8090 --motor-strength 40 --no-3d "$@"
+  --belt 127.0.0.1:8090 --motor-strength 40 --zone-metres 1.5 --no-3d "$@"

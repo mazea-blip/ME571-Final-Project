@@ -29,13 +29,17 @@ their nearest part is closer than --zone-metres (default 1.0).
 Closeness: without --belt, a red zone's box shows how close it is as a %, rising from 1% at the
 alert distance to 100% at --zone-full (default 0.3) times it: 0.3 m with --zone-metres 1.0.
 
-Belt motors: with --belt HOST:PORT, every depth frame sends each zone's motor level to
-tools/belt_gpio.py on the belt's Pi, which drives one motor pin per zone with PWM, harder the
-higher the level. Every red zone gets the same level, --motor-strength (default 100), and a clear
-zone 0. Start it and an SSH tunnel to it first (docs/raspberry-pi.md). If the frames stop, the Pi
-sets every pin low. The motors start off: click the MOTORS button at the top left of the camera
-window, or press b, to turn them on, and again to turn them off, which sets every pin low at once.
-With --no-view there is no button, so they run from the start.
+Belt motors: with --belt HOST:PORT, every depth frame tells tools/belt_gpio.py on the belt's Pi
+what each zone's motor should do; it drives one motor pin per zone with PWM, harder the higher the
+level. A red zone's motor pulses at --motor-strength (default 100): one --pulse-on (0.1 s) pulse
+every --pulse-slow (1.5) seconds at the alert distance, the gap shrinking in step with the distance
+until it runs steady at --pulse-solid (0.1) metres and closer. A clear zone's motor is off. Start
+belt_gpio.py and an SSH tunnel to it first (docs/raspberry-pi.md). If the frames stop, the Pi sets
+every pin low. The motors start off: click the MOTORS button at the top left of the camera window,
+or press b, to turn them on, and again to turn them off, which sets every pin low at once. With
+--no-view there is no button, so they run from the start. Click a zone's box in the camera window
+to run its motor steady by hand, whether MOTORS is on or off, and click it again to stop it;
+turning MOTORS off stops those too.
 
 Sliders: under the button, Strength sets the motor level (with --belt) and Distance the alert
 distance in metres (model 5); click or drag along them, or use the keys below. They start from
@@ -49,6 +53,7 @@ Keys (with the camera or depth window focused):
     c         clear the map
     z         toggle the belt zones
     b         turn the belt motors on/off (with --belt; same as the camera window's button)
+    click a zone (camera window, with --belt): run that zone's motor by hand, click again to stop
     [ ]       motor strength down/up 5% (with --belt)
     - =       alert distance down/up 0.05 m
     q / Esc   quit
@@ -121,7 +126,10 @@ ZONES = [
 ZONE_BAND = (0.70, 1.00)  # rows checked, as fractions of the image height: the bottom 30%
 ZONE_PERCENTILE = 10      # a zone's distance is the depth of its nearest 10% of pixels
 ZONE_FULL = 0.3           # motor strength is full at this fraction of the alert distance (--zone-full)
-BELT_PROTOCOL = "2"       # tools/belt_gpio.py's PROTOCOL: a strength 0-100 per zone
+BELT_PROTOCOL = "3"       # tools/belt_gpio.py's PROTOCOL: a strength 0-100 per zone, steady or pulsing
+PULSE_ON = 0.1            # seconds each pulse lasts (--pulse-on)
+PULSE_SLOW = 1.5          # seconds from one pulse to the next at the alert distance (--pulse-slow)
+PULSE_SOLID = 0.1         # metres at and below which a red zone's motor runs steady (--pulse-solid)
 
 
 def nearest_multiple(x: int, p: int) -> int:
@@ -339,36 +347,79 @@ def fraction(text: str) -> float:
 
 
 class Belt(threading.Thread):
-    """Sends each depth frame's motor strengths to tools/belt_gpio.py on the Pi: a line with a
-    percentage per zone in ZONES order, e.g. "0 0 45 0 0 100". Runs off the model thread so a
-    slow link never holds up the depth, and reconnects by itself. The Pi sets every pin low
-    when the lines stop."""
+    """Tells tools/belt_gpio.py on the Pi what each zone's motor should do, after each depth frame:
+    a line with one plan per zone in ZONES order, e.g. "0 0 40/100/900 0 0 40". 0 is off, a
+    strength alone is steady, and STRENGTH/ON/OFF pulses, on for ON ms and off for OFF ms; the Pi
+    times the pulses. A red zone pulses, once every pulse_slow seconds at the alert distance and
+    more often as it gets closer, until it runs steady at pulse_solid metres. A zone turned on by
+    hand runs steady. Runs off the model thread so a slow link never holds up the depth, and
+    reconnects by itself. The Pi sets every pin low when the lines stop."""
 
-    def __init__(self, address: tuple[str, int]):
+    def __init__(self, address: tuple[str, int], pulse_on: float = PULSE_ON, pulse_slow: float = PULSE_SLOW,
+                 pulse_solid: float = PULSE_SOLID):
         super().__init__(daemon=True)
         self.address = address
+        self.pulse_on, self.pulse_slow, self.pulse_solid = pulse_on, pulse_slow, pulse_solid
         self.status = "connecting..."
         self.cond = threading.Condition()
         self.levels, self.seq = "", 0
         self.enabled = False  # motors start off; set_enabled() turns them on
-        self.level = 100      # every red zone's motor level, 0-100 (--motor-strength, the Strength slider)
+        self.level = 100      # motor strength, 0-100 (--motor-strength, the Strength slider)
+        self.manual: set[int] = set()  # zones turned on by hand, as indexes into ZONES
+        self.zones: list[Zone] = []    # the newest depth frame's zones
+        self.far = 1.0                 # the alert distance, where the pulses are slowest
+        # per zone: None for off, else (strength, seconds from one pulse to the next; 0 for steady)
+        self.plans: list[tuple[int, float] | None] = [None] * len(ZONES)
 
-    def update(self, zones: list[Zone]) -> None:
+    def plan(self, i: int, z: Zone | None) -> tuple[int, float] | None:
+        if not self.level:
+            return None
+        if i in self.manual:
+            return self.level, 0.0
+        if not (self.enabled and z is not None and z.alert):
+            return None
+        if z.metres:  # 0 at pulse_solid metres and closer, 1 at the alert distance
+            f = (z.near - self.pulse_solid) / max(self.far - self.pulse_solid, 1e-6)
+        else:  # relative depth has no metres: go by the zone's closeness instead
+            f = 1.0 - z.level
+        f = min(max(f, 0.0), 1.0)
+        return self.level, (self.pulse_on + (self.pulse_slow - self.pulse_on) * f if f > 0 else 0.0)
+
+    def compose(self) -> None:
+        """Work out every zone's plan and the line that carries them. Call with self.cond held."""
+        zones = self.zones or [None] * len(ZONES)
+        self.plans = [self.plan(i, z) for i, z in enumerate(zones)]
+        on = round(self.pulse_on * 1000)
+        tokens = []
+        for p in self.plans:
+            off = round((p[1] - self.pulse_on) * 1000) if p is not None and p[1] else 0
+            tokens.append("0" if p is None else f"{p[0]}/{on}/{off}" if off > 0 else str(p[0]))
+        self.levels = " ".join(tokens)
+        self.seq += 1
+        self.cond.notify()
+
+    def update(self, zones: list[Zone], far: float) -> None:
+        """A new depth frame's zones, and the alert distance they were judged by."""
         with self.cond:
-            self.levels = " ".join(str(self.level) if self.enabled and z.alert else "0" for z in zones)
-            self.seq += 1
-            self.cond.notify()
+            self.zones, self.far = zones, far
+            self.compose()
 
     def set_enabled(self, on: bool) -> None:
-        """Turn the motors on or off. Off sends zeros straight away, so the pins go low without
-        waiting for the next depth frame."""
+        """Turn the motors on or off. Off also stops the ones turned on by hand, and sends at once,
+        so the pins go low without waiting for the next depth frame."""
         with self.cond:
             self.enabled = on
             if not on:
-                self.levels = " ".join("0" for _ in ZONES)
-                self.seq += 1
-                self.cond.notify()
+                self.manual.clear()
+            self.compose()
         print(f"belt motors: {'on' if on else 'off'}", flush=True)
+
+    def toggle_manual(self, i: int) -> None:
+        """Run zone i's motor steady by hand, or stop it if it already is."""
+        with self.cond:
+            self.manual ^= {i}
+            self.compose()
+        print(f"belt motor {ZONES[i][0]}: {'on' if i in self.manual else 'off'} by hand", flush=True)
 
     def set_status(self, status: str) -> None:
         if status != self.status:
@@ -701,7 +752,7 @@ class Worker(threading.Thread):
                 time.sleep(0.5)
                 continue
             if self.belt is not None:
-                self.belt.update(zones)
+                self.belt.update(zones, self.zone_metres if metric else self.zone_near)
             now = time.perf_counter()
             if last_done is not None:
                 inst = 1.0 / max(now - last_done, 1e-6)
@@ -795,22 +846,52 @@ def draw_sliders(img: np.ndarray, sliders: list[tuple[Slider, str]]) -> None:
         slider.draw(img, text)
 
 
-def draw_zones(img: np.ndarray, zones: list[Zone], motor: str | None = None) -> None:
-    """Zone band outline, each zone's box and ratio; alerting zones in thick red. With motor
-    (the belt's level, e.g. "60%" or "off"), red zones show that instead of their closeness %."""
+def draw_zones(img: np.ndarray, zones: list[Zone], motors: list[str] | None = None,
+               manual: set[int] | frozenset[int] = frozenset()) -> None:
+    """Zone band outline, each zone's box and distance; alerting zones in thick red, and zones
+    whose motor is on by hand (manual, indexes into ZONES) in thick green. With motors (with
+    --belt: what each zone's motor is doing, e.g. "40%, 0.8 s"), red and hand-run zones show that
+    on a third line; without, red zones show their closeness %."""
     h, w = img.shape[:2]
     y0, y1 = int(h * ZONE_BAND[0]), min(int(h * ZONE_BAND[1]), h - 1)  # keep the bottom edge on screen
     cv2.rectangle(img, (0, y0), (w - 1, y1), (255, 255, 0), 1)
     font = cv2.FONT_HERSHEY_SIMPLEX
-    for z in zones:
+    for i, z in enumerate(zones):
         x0, x1 = int(w * z.x0), int(w * z.x1) - 1
-        colour = (0, 0, 255) if z.alert else (230, 230, 230)
-        cv2.rectangle(img, (x0, y0), (x1, y1), colour, 3 if z.alert else 1)
-        shown = motor if motor is not None else f"{z.strength}%"
-        reading = f"{z.near:.2f}{' m' if z.metres else ''}" + (f"  {shown}" if z.alert else "")
-        for text, y in ((z.name, y1 - 34), (reading, y1 - 10)):
+        by_hand = i in manual
+        colour = (0, 200, 0) if by_hand else (0, 0, 255) if z.alert else (230, 230, 230)
+        bold = by_hand or z.alert
+        cv2.rectangle(img, (x0, y0), (x1, y1), colour, 3 if bold else 1)
+        texts = [z.name, f"{z.near:.2f}{' m' if z.metres else ''}"]
+        if motors is not None and bold:
+            texts.append(motors[i])
+        elif motors is None and z.alert:
+            texts[1] += f"  {z.strength}%"
+        for k, text in enumerate(texts):
+            y = y1 - 10 - 24 * (len(texts) - 1 - k)
             cv2.putText(img, text, (x0 + 8, y), font, 0.6, (0, 0, 0), 4, cv2.LINE_AA)
-            cv2.putText(img, text, (x0 + 8, y), font, 0.6, colour, 2 if z.alert else 1, cv2.LINE_AA)
+            cv2.putText(img, text, (x0 + 8, y), font, 0.6, colour, 2 if bold else 1, cv2.LINE_AA)
+
+
+def zone_at(fx: float, fy: float, mirrored: bool) -> int | None:
+    """The index in ZONES of the zone box at (fx, fy), as fractions of the displayed image's width
+    and height, or None if that point isn't in one."""
+    if not ZONE_BAND[0] <= fy <= ZONE_BAND[1]:
+        return None
+    if mirrored:
+        fx = 1 - fx
+    return next((i for i, (_, a, b) in enumerate(ZONES) if a <= fx < b), None)
+
+
+def motor_label(belt: "Belt", i: int) -> str:
+    """What zone i's motor is doing, for its box: "off", "40%, steady", "40%, 0.8 s" (a pulse
+    every 0.8 s) or "40% by hand"."""
+    p = belt.plans[i]
+    if p is None:
+        return "off"
+    if i in belt.manual:
+        return f"{p[0]}% by hand"
+    return f"{p[0]}%, steady" if not p[1] else f"{p[0]}%, {p[1]:.1f} s"
 
 
 def open_source(src: str, width: int, height: int, wait_s: float = 30) -> cv2.VideoCapture:
@@ -1020,11 +1101,23 @@ def main() -> None:
     p.add_argument("--motor-strength", type=int, default=100, choices=range(101), metavar="PCT",
                    help="with --belt, every red zone's motor level, 0-100 (default: %(default)s); belt_gpio.py "
                         "turns it into a duty between its --min-duty and --max-duty. The Strength slider changes it")
+    p.add_argument("--pulse-on", type=float, default=PULSE_ON, metavar="S",
+                   help="with --belt, how long each motor pulse lasts, in seconds (default: %(default)s)")
+    p.add_argument("--pulse-slow", type=float, default=PULSE_SLOW, metavar="S",
+                   help="with --belt, seconds from one pulse to the next at the alert distance; closer, they come "
+                        "more often (default: %(default)s)")
+    p.add_argument("--pulse-solid", type=float, default=PULSE_SOLID, metavar="M",
+                   help="with --belt and model 5, a red zone's motor runs steady at this many metres and closer "
+                        "(default: %(default)s)")
     args = p.parse_args()
+    if not 0 < args.pulse_on <= args.pulse_slow <= 60:
+        p.error("need 0 < --pulse-on <= --pulse-slow <= 60 seconds")
+    if args.pulse_solid < 0:
+        p.error("--pulse-solid can't be negative")
     zone_config = load_zone_config(args.config)
     belt = None
     if args.belt and not args.headless:
-        belt = Belt(args.belt)
+        belt = Belt(args.belt, args.pulse_on, args.pulse_slow, args.pulse_solid)
         belt.start()
 
     device = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
@@ -1058,7 +1151,8 @@ def main() -> None:
     show_zones = args.zones
     last_log = time.perf_counter()
     footer = ("1-5 model  r res  s smooth  m 3D mode  c clear map  z zones  "
-              + ("b motors  [ ] strength  " if belt is not None else "") + "- = distance  q quit")
+              + ("b motors  [ ] strength  click zone: by hand  " if belt is not None else "")
+              + "- = distance  q quit")
     print("Keys" + __doc__.split("Keys")[1].split("Test without")[0].rstrip(), flush=True)
 
     # The camera window's controls: the MOTORS button and Strength (with --belt), and Distance.
@@ -1072,6 +1166,8 @@ def main() -> None:
         if belt is not None:
             belt.level = round(strength.value)
 
+    frame_size = [0, 0]  # the camera window's image width and height, for clicks on the zones
+
     def mouse(event: int, x: int, y: int, *_) -> None:
         if event == cv2.EVENT_LBUTTONDOWN:
             x0, y0, x1, y1 = MOTOR_BUTTON
@@ -1079,6 +1175,12 @@ def main() -> None:
                 belt.set_enabled(not belt.enabled)
                 return
             dragging[:] = [s for s in sliders if s.hit(x, y)][:1]
+            w, h = frame_size
+            if belt is not None and show_zones and not dragging and w and h:
+                i = zone_at(x / w, y / h, mirror)
+                if i is not None:
+                    belt.toggle_manual(i)
+                    return
         elif event == cv2.EVENT_LBUTTONUP:
             dragging.clear()
         if dragging and event in (cv2.EVENT_LBUTTONDOWN, cv2.EVENT_MOUSEMOVE):
@@ -1100,6 +1202,7 @@ def main() -> None:
             bgr = cv2.resize(bgr, (args.width, round(bgr.shape[0] * args.width / bgr.shape[1])), interpolation=cv2.INTER_AREA)
         if mirror:
             bgr = cv2.flip(bgr, 1)
+        frame_size[:] = bgr.shape[1], bgr.shape[0]
         worker.submit(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
 
         with worker.lock:
@@ -1109,10 +1212,11 @@ def main() -> None:
             shown_id, zones = result[1], result[2]
         canvas = depth_img.copy() if depth_img is not None else np.zeros_like(bgr)
         metric = MODELS[worker.model_key] in METRIC
-        motor = None if belt is None else f"{belt.level}%" if belt.enabled else "off"
         if show_zones:
-            draw_zones(bgr, zones, motor)
-            draw_zones(canvas, zones, motor)
+            motors = None if belt is None else [motor_label(belt, i) for i in range(len(ZONES))]
+            manual = frozenset() if belt is None else frozenset(belt.manual)
+            draw_zones(bgr, zones, motors, manual)
+            draw_zones(canvas, zones, motors, manual)
         if belt is not None:
             draw_motor_button(bgr, belt.enabled)
         draw_sliders(bgr, [(s, f"{s.value:.0f}%" if s is strength
@@ -1129,10 +1233,14 @@ def main() -> None:
             threshold = worker.zone_metres if metric else worker.zone_near
             unit = " m" if metric else "x median depth"
             lines.append(f"zones: alert < {threshold:.2f}{unit}, " + (
-                f"motors at {belt.level}% while red" if belt is not None
+                f"red pulses at {belt.level}%: every {belt.pulse_slow:g} s there, steady at "
+                + (f"{belt.pulse_solid:.2f} m" if metric else f"{threshold * worker.zone_full:.2f}{unit}")
+                if belt is not None
                 else f"100% closeness at {threshold * worker.zone_full:.2f}{unit}"))
         if belt is not None:
-            lines.append(f"belt GPIO: {belt.status}, motors {'ON' if belt.enabled else 'OFF'}")
+            by_hand = ", ".join(ZONES[i][0] for i in sorted(belt.manual))
+            lines.append(f"belt GPIO: {belt.status}, motors {'ON' if belt.enabled else 'OFF'}"
+                         + (f", by hand: {by_hand}" if by_hand else ""))
         if worker.note:
             lines.append(worker.note)
         draw_hud(canvas, lines, footer)
