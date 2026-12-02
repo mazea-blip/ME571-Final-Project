@@ -12,8 +12,9 @@ live.py runs on the laptop and reaches this through an SSH tunnel (docs/raspberr
 each depth frame it sends a strength from 0 to 100 per zone: 0 while the zone is clear, and
 its Strength slider's level while the zone is red. Each zone's pin drives its motor with PWM,
 switching it --freq times a second and on for a share of each cycle (the duty cycle) that goes
-from --min-duty at strength 1 to --max-duty at 100. A duty of 100% holds the pin steady high
-instead, so full strength is exact: lgpio's PWM timing varies (100% once read 96% on the pin).
+from --min-duty at strength 1 to --max-duty at 100. Each pin's PWM runs from start to finish and
+only its duty changes, 0% while the motor is off: stopping lgpio's PWM and starting it again, over
+and over, made every pin's PWM go dead after a minute or two of use (Motors.set).
 
     Zone        GPIO  Header pin
     Far-Left    26    37
@@ -72,9 +73,9 @@ class Motors:
         self.pins, self.freq, self.min_duty, self.max_duty = pins, freq, min_duty, max_duty
         for pin in pins:
             lgpio.gpio_claim_output(self.handle, pin, 0)
+            lgpio.tx_pwm(self.handle, pin, freq, 0)  # runs until close(), at 0% while the motor is off
         self.off = (0,) * len(pins)
         self.levels = self.off
-        self.pwm: set[int] = set()  # pins whose PWM is running; the others are held steady low or high
 
     def duty(self, level: int) -> float:
         """Strength 0-100 to duty cycle in percent: 0 is off, 1 is --min-duty, 100 is --max-duty."""
@@ -83,26 +84,40 @@ class Motors:
         return self.min_duty + (self.max_duty - self.min_duty) * (level - 1) / 99
 
     def set(self, levels: tuple[int, ...]) -> None:
-        for pin, old, new in zip(self.pins, self.levels, levels):
+        """Set each pin's PWM duty for these strengths, 0% for off. The PWM is never stopped here: on
+        2026-12-02, stopping it (tx_pwm with frequency 0) whenever a motor stopped and starting it
+        again for the next made every pin's PWM go dead, for good, after 70-150 s and 1,200-1,600
+        stops and starts on unused pins, while every call kept succeeding; only a new process
+        recovered. A start straight after a stop was also lost outright. Changing a running PWM's
+        duty instead held up for 4 minutes and 3,400 changes on six pins."""
+        done = list(self.levels)
+        for i, (pin, old, new) in enumerate(zip(self.pins, self.levels, levels)):
             if new == old:
                 continue
-            duty = self.duty(new)
-            if 0 < duty < 100:
-                lgpio.tx_pwm(self.handle, pin, self.freq, duty)
-                self.pwm.add(pin)
+            try:
+                lgpio.tx_pwm(self.handle, pin, self.freq, self.duty(new))
+            except lgpio.error as e:  # e.g. this pin's queue of PWM changes is full: try again next tick
+                log(f"{ZONES[i]}: PWM change to {new} failed ({e}), retrying")
                 continue
-            if pin in self.pwm:  # stop the PWM (lgpio refuses to stop one that isn't running)
-                lgpio.tx_pwm(self.handle, pin, 0, 0)
-                self.pwm.discard(pin)
-            lgpio.gpio_write(self.handle, pin, 1 if duty >= 100 else 0)  # 100% is steady high, not PWM
-        self.levels = levels
+            done[i] = new
+        self.levels = tuple(done)
 
     def describe(self, levels: tuple[int, ...]) -> str:
         return ", ".join(f"{zone} {level} (duty {self.duty(level):.0f}%)"
                          for zone, level in zip(ZONES, levels) if level) or "none"
 
     def close(self) -> None:
+        """Every pin to 0%, then stop the PWM and hold the pins low."""
         self.set(self.off)
+        time.sleep(0.01)  # a change takes effect at the end of the PWM cycle in progress
+        for pin in self.pins:
+            try:
+                lgpio.tx_pwm(self.handle, pin, 0, 0)
+            except lgpio.error:
+                pass
+        time.sleep(0.01)
+        for pin in self.pins:
+            lgpio.gpio_write(self.handle, pin, 0)
         lgpio.gpiochip_close(self.handle)
 
 
@@ -195,9 +210,16 @@ def main() -> None:
         p.error("--freq must be from 1 to 10000 Hz")
 
     # Stop cleanly (pins low) on kill or on losing the SSH session; nohup's ignored SIGHUP stays ignored.
+    # Only the first signal counts: `uv run` passes a SIGTERM on to this program, so pkill can deliver two,
+    # and a second sys.exit() would cut close() short and leave the pins as they were.
+    def stop(*_):
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
+        sys.exit(0)
+
     for sig in (signal.SIGTERM, signal.SIGHUP):
         if signal.getsignal(sig) != signal.SIG_IGN:
-            signal.signal(sig, lambda *_: sys.exit(0))
+            signal.signal(sig, stop)
 
     motors = Motors(find_chip(pin_list[0]), pin_list, args.freq, args.min_duty, args.max_duty)
     log("pins: " + ", ".join(f"{zone} GPIO{pin}" for zone, pin in zip(ZONES, pin_list))

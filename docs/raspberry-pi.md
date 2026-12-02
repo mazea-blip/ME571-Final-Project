@@ -226,8 +226,15 @@ closes the tunnel it opened (it reuses one that's already open) and leaves the P
   the least that still starts a coin motor, so tune both limits on the bench: at 14–19% on the pin
   from a 3 V supply, under 0.5 V at the motor, none of them moved. Sampled hundreds of thousands of times
   on the pin, lgpio's PWM came out 0–5 points over what's asked, varying between runs and pins (14% read
-  13.7–18.7%, 75% read 75–80%), and 100% once read 96%. So the program holds a pin steady high for 100%,
-  which is exact every time.
+  13.7–18.7%, 75% read 75–80%), and 100% once read 96%.
+- **Each pin's PWM is never stopped while the program runs.** It starts at 0% and only its duty changes,
+  0% while the motor is off. The program used to stop the PWM whenever a motor stopped and start it again
+  for the next one; on 2026-12-02 that made every pin's PWM go dead after a few minutes of use (on unused
+  pins: after 70–150 s and 1,200–1,600 stops and starts of pulsing), while the program, the link and every
+  lgpio call carried on as if nothing were wrong. Only a new process recovered, and `belt_view.sh` reuses
+  the running one, so the motors stayed dead until the Pi restarted. Changing a running PWM's duty
+  instead held up for 4 minutes and 3,400 changes on six pins. lgpio also lost a start that came within a
+  PWM cycle of a stop. So 100% is PWM too now, not a pin held high.
 - **It doesn't need `sudo`.** `/dev/gpiochip4` belongs to `dialout`. `uv run` installs `lgpio` from the
   script's own header, so it doesn't need the project's environment, which doesn't install on the Pi.
   lgpio makes a notification pipe, `.lgd-nfy0`, which the program puts in `/tmp`.
