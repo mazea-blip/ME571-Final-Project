@@ -51,11 +51,11 @@ buzz.
 
 | Part | Pre-proposal spec | Notes |
 |---|---|---|
-| Chest camera | 720p USB, 100° lens, angled ~10° down | ELP-USB100W07M-MHV100: OV9712 sensor, 1280×720, M7 lens sold as 100° but 93° horizontal and 98° diagonal per its spec sheet, so `--hfov 93` and a focal length of about 607 px at 1280 px wide. 30 fps at 1280×720 only in MJPEG (10 fps in YUY2, measured on the Pi). |
+| Chest camera | 720p USB, 100° lens, angled ~10° down | ELP-USB100W07M-MHV100: OV9712 sensor, 1280×720, M7 lens sold as 100° but 93° horizontal and 98° diagonal per its spec sheet, so `--hfov 93` and a focal length of about 607 px at 1280 px wide. 30 fps at 1280×720 only in MJPEG (10 fps in YUY2, measured on the Pi). The 93° hasn't been measured, and a wrong value scales every metric distance by the same factor. Draws 150 mA at 5 V. The board is 32×32 mm with a mounting hole in each corner. |
 | ToF sensors | 2× VL53L1X at the hips, angled ~30° outward, 0–4 m | Shared I2C bus; separate XSHUT pins give each a unique address at startup. A third is kept as a spare. |
 | Controller | Raspberry Pi (a Pi 5 in the risk estimates) | Pocket unit, with the battery. A Pi 5 (16 GB) on Ubuntu Server 24.04, set up as in [raspberry-pi.md](raspberry-pi.md). |
 | Power | 5 V / 3 A, 10,000 mAh bank in a vented pocket enclosure | About 3–4 hours of use. A Pi 5 is rated for 5 V / 5 A; on weaker supplies it browned out (see [Risks](#risks)). |
-| Motors | 4× 3 V coin vibration motors, two on each hip, none at the front | Driven through a ULN2803A Darlington array module (eight channels, base resistors and flyback diodes built in); wiring in [raspberry-pi.md](raspberry-pi.md#motor-pins) |
+| Motors | 4× 3 V coin vibration motors, two on each hip, none at the front | DIANN 10×3 mm coin motors (pack of ten): rated 3 V and 85 mA, 1.5–3.7 V, 12,000 rpm, with an adhesive back. Red lead to +, blue (or black) to −. Six running at once draw about 0.5 A. Driven through a ULN2803A Darlington array module (eight channels rated 50 V / 500 mA each, 2.7 kΩ base resistors and flyback diodes built in); it came in a pack of three, so two are spares. Wiring in [raspberry-pi.md](raspberry-pi.md#motor-pins) |
 
 Signal chain. In the pre-proposal (Fig. 1) the Pi did everything: camera and ToF sensors → Raspberry Pi
 (object detection and distance mapping) → transistor drivers → vibration motors. The image processing has
