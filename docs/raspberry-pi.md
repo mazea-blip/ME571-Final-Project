@@ -200,6 +200,13 @@ ssh -N -i ~/.ssh/id_ed25519_pi -L 8090:127.0.0.1:8090 hben09@raspberrypi.local
 uv run tools/live.py --source http://127.0.0.1:8080/stream --model 5 --hfov 93 --belt 127.0.0.1:8090
 ```
 
+`tools/belt_view.sh` on the laptop does these steps, and the camera stream's above, in one go. It starts ustreamer and
+`belt_gpio.py` on the Pi if they aren't running (with the default duty), prints the 5 V rail and
+`get_throttled`, opens one tunnel for ports 8080 and 8090 and runs `live.py` with the motors off, Strength at
+40% and no browser 3D view. It refuses `--no-view`, which would run the motors from the start, and stops if
+another `live.py` is already connected to `belt_gpio.py`, which serves one at a time. On quit it
+closes the tunnel it opened (it reuses one that's already open) and leaves the Pi's programs running. `PI_HOST` and `PI_KEY` override the SSH host and key.
+
 - **Strength and distance.** Every red zone gets the same strength, 0 to 100: `--motor-strength`
   (default 100) at the start, then whatever the camera window's Strength slider is set to. A zone turns
   red when its nearest part is closer than the alert distance: `--zone-metres` (default 1.0 m) at the

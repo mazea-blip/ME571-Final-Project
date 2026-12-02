@@ -38,6 +38,7 @@ Models download from Hugging Face on first use. Put photos and clips in `footage
 | `tools/compare.py` | Runs four DA3 models on the same frames and measures how much they disagree |
 | `tools/live.py` + `web/live3d.html` | Webcam depth, live, with the belt's motor zones and a browser 3D view |
 | `tools/belt_gpio.py` | Runs on the Pi: one motor per belt zone, driven by `live.py --belt` with PWM |
+| `tools/belt_view.sh` | One command for the belt: starts the Pi's camera stream and motor program, opens the tunnel and runs `live.py --belt` with the motors off |
 
 ## Live webcam
 
@@ -54,6 +55,10 @@ The last two lines need the Pi's camera stream and an SSH tunnel; see
 that turns red runs its motor on the Pi, through `tools/belt_gpio.py` running there. The motors start
 off: the camera window has a MOTORS button, a Strength slider for the motor level and a Distance slider
 for the alert distance; see [docs/raspberry-pi.md](docs/raspberry-pi.md#motor-pins).
+
+`tools/belt_view.sh` does all of that in one step: it starts whatever isn't running on the Pi, opens the
+tunnel and runs the last line with Strength at 40% and no browser 3D view. The motors stay off until you
+click MOTORS. Options after it go to `live.py`.
 
 ## Headless quadrant logging
 
