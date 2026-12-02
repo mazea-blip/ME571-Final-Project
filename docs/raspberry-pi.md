@@ -186,7 +186,7 @@ module: eight Darlington switches with the base resistors and flyback diodes bui
 - **Use 4 or 5 V for the motors, not 3.3 V.** A Darlington drops about 1 V when on, so a 3.3 V supply
   leaves about 2.3 V for a 3 V motor. With 4 V, a pin held fully on (strength 100 with `--max-duty 100`)
   gives the motor about 3 V; this is the bench setup used on 2026-11-30. 5 V leaves about 4 V, which is
-  above the motor's rating, so full strength is capped at 75% PWM (`--max-duty`), about 3 V on average.
+  above the motor's 3.7 V maximum, so full strength is capped at 75% PWM (`--max-duty`), about 3 V on average.
   Take the motor supply from the power bank or a bench supply rather than the Pi's 5 V pin, because the
   Pi already browns out on weak supplies (see [Power](#power)).
 
