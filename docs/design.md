@@ -116,4 +116,4 @@ with the 5–10 fps the pre-proposal expected from YOLOv8n on a Pi 5.
   labels the VL53L5CX (an 8×8 grid of distances per sensor).
 - **Zone boundaries.** The pre-proposal doesn't give the angle each zone covers or how wide the central
   gap is. `tools/live.py` starts with equal fifths of the image width (the middle fifth is the gap) in a
-  band from 35% to 65% of the image height, measured in pixels rather than angles.
+  band across the bottom 30% of the image height (70% to 100%), measured in pixels rather than angles.

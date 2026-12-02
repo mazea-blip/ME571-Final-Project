@@ -15,7 +15,7 @@ live 3D point cloud (http://127.0.0.1:8766). The 3D view has two modes:
                  Needs a model with a camera head (SMALL, BASE, LARGE-1.1). It drifts.
 
 Belt zones: both windows show six motor zones (Far-Left, Left, Near-Left,
-Near-Right, Right, Far-Right; straight ahead is left out) in a band at waist height. A zone turns red
+Near-Right, Right, Far-Right; straight ahead is left out) in a band along the bottom. A zone turns red
 when its nearest 10% of pixels is closer than --zone-near (default 0.5) times the frame's
 median depth; the number in each zone is that ratio. Left and right are the camera's own
 view, so they stay right when the picture is mirrored. Use --no-mirror for a chest camera.
@@ -118,7 +118,7 @@ ZONES = [
     ("Right", 0.6 + 0.4 / 3, 0.6 + 0.8 / 3),
     ("Far-Right", 0.6 + 0.8 / 3, 1.0),
 ]
-ZONE_BAND = (0.35, 0.65)  # rows checked, as fractions of the image height: about waist height
+ZONE_BAND = (0.70, 1.00)  # rows checked, as fractions of the image height: the bottom 30%
 ZONE_PERCENTILE = 10      # a zone's distance is the depth of its nearest 10% of pixels
 ZONE_FULL = 0.3           # motor strength is full at this fraction of the alert distance (--zone-full)
 BELT_PROTOCOL = "2"       # tools/belt_gpio.py's PROTOCOL: a strength 0-100 per zone
@@ -796,10 +796,10 @@ def draw_sliders(img: np.ndarray, sliders: list[tuple[Slider, str]]) -> None:
 
 
 def draw_zones(img: np.ndarray, zones: list[Zone], motor: str | None = None) -> None:
-    """Waist band outline, each zone's box and ratio; alerting zones in thick red. With motor
+    """Zone band outline, each zone's box and ratio; alerting zones in thick red. With motor
     (the belt's level, e.g. "60%" or "off"), red zones show that instead of their closeness %."""
     h, w = img.shape[:2]
-    y0, y1 = int(h * ZONE_BAND[0]), int(h * ZONE_BAND[1])
+    y0, y1 = int(h * ZONE_BAND[0]), min(int(h * ZONE_BAND[1]), h - 1)  # keep the bottom edge on screen
     cv2.rectangle(img, (0, y0), (w - 1, y1), (255, 255, 0), 1)
     font = cv2.FONT_HERSHEY_SIMPLEX
     for z in zones:

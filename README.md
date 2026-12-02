@@ -91,7 +91,7 @@ zones, `q` quit. `--source` takes a camera index (default `0`, the built-in came
 M4 Pro, DA3-BASE runs at about 18 fps at 392 px and DA3-SMALL at about 30.
 
 Both windows show six belt zones—three on the left (Far-Left, Left, Near-Left) and three on the right
-(Near-Right, Right, Far-Right)—in a band at waist height. The left and right bands cover 40% of the
+(Near-Right, Right, Far-Right)—in a band across the bottom 30% of the image. The left and right bands cover 40% of the
 image width each, and the center 20% is left out. A zone turns red
 when its nearest 10% of pixels is closer than `--zone-near` (default 0.5) times the frame's median depth;
 the number shown in each zone is that ratio. Webcams are mirrored by default and the zones follow the
